@@ -36,11 +36,34 @@ export function createRenderer(canvas) {
   let bgType = 'none'; // 'none' | 'image' | 'video'
   let gameplayVideo = null; // gameplay footage for corner window
 
-  // Offscreen canvases for blur
+  // Offscreen canvases for blur & caching
   const bgOffscreen = document.createElement('canvas');
   bgOffscreen.width = 540;
   bgOffscreen.height = 960;
   const bgCtx = bgOffscreen.getContext('2d');
+
+  // Half-res filtered buffer for video backgrounds (~4x faster than full-res blur)
+  const bgBlurOffscreen = document.createElement('canvas');
+  bgBlurOffscreen.width = 540;
+  bgBlurOffscreen.height = 960;
+  const bgBlurCtx = bgBlurOffscreen.getContext('2d');
+
+  // Full-res cached background for static images (avoids running blur(60px) 60 times/sec)
+  const bgImageCache = document.createElement('canvas');
+  bgImageCache.width = W;
+  bgImageCache.height = H;
+  const bgImageCacheCtx = bgImageCache.getContext('2d');
+  let bgImageCacheKey = '';
+
+  // Pre-rendered static scanlines overlay (replaces 640 fillRect calls per frame)
+  const scanlinesCanvas = document.createElement('canvas');
+  scanlinesCanvas.width = W;
+  scanlinesCanvas.height = H;
+  const scanlinesCtx = scanlinesCanvas.getContext('2d');
+  scanlinesCtx.fillStyle = 'rgba(0, 0, 0, 0.04)';
+  for (let y = 0; y < H; y += 3) {
+    scanlinesCtx.fillRect(0, y, W, 1);
+  }
 
   // Config
   let config = {
@@ -89,8 +112,9 @@ export function createRenderer(canvas) {
 
   // ── Fade state (for export) ──
   let fadeAlpha = 0; // 0 = fully visible, 1 = fully black
-  let fadeMode = 'none'; // 'in' | 'out' | 'none'
+  let fadeMode = 'none'; // 'in' | 'out' | 'hold-black' | 'none'
   let fadeStart = 0;
+  let fadeDuration = 1.2;
   const FADE_DURATION = 1.2;
 
   // ── Hook→Card transition flash ──
@@ -128,20 +152,27 @@ export function createRenderer(canvas) {
   }
 
   function setCoverArt(src) {
-    if (!src) { coverImg = null; return; }
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => { coverImg = img; };
-    img.src = src;
+    if (!src) {
+      coverImg = null;
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => { coverImg = img; resolve(img); };
+      img.onerror = () => { resolve(null); };
+      img.src = src;
+    });
   }
 
   function setBackground(src, type) {
     bgType = type;
+    bgImageCacheKey = '';
     if (type === 'image') {
       bgVideo = null;
       const img = new Image();
       img.crossOrigin = 'anonymous';
-      img.onload = () => { bgImg = img; };
+      img.onload = () => { bgImg = img; bgImageCacheKey = ''; };
       img.src = src;
     } else if (type === 'video') {
       bgImg = null;
@@ -159,6 +190,7 @@ export function createRenderer(canvas) {
   function setBackgroundVideo(videoEl) {
     bgVideo = videoEl;
     bgType = 'video';
+    bgImageCacheKey = '';
   }
 
   function setGameImage(src) {
@@ -177,8 +209,28 @@ export function createRenderer(canvas) {
     img.src = src;
   }
 
-  function startFadeIn() { fadeMode = 'in'; fadeStart = time; fadeAlpha = 1; }
-  function startFadeOut() { fadeMode = 'out'; fadeStart = time; fadeAlpha = 0; }
+  function startFadeIn(durationSec = FADE_DURATION) {
+    if (!durationSec || durationSec <= 0) {
+      fadeMode = 'none';
+      fadeAlpha = 0;
+      return;
+    }
+    fadeMode = 'in';
+    fadeStart = time;
+    fadeDuration = durationSec;
+    fadeAlpha = 1;
+  }
+  function startFadeOut(durationSec = FADE_DURATION) {
+    if (!durationSec || durationSec <= 0) return;
+    fadeMode = 'out';
+    fadeStart = time;
+    fadeDuration = durationSec;
+    fadeAlpha = 0;
+  }
+  function resetFade() {
+    fadeMode = 'none';
+    fadeAlpha = 0;
+  }
   function triggerBeat(intensity) {
     const mult = 1.6 * (config.beatIntensity ?? 1.0);
     beatFlash = Math.min(1, (intensity || 0.8) * mult);
@@ -233,17 +285,45 @@ export function createRenderer(canvas) {
     return curY;
   }
 
-  // ── Hex to RGBA helper ──
+  // ── Hex to RGBA helper (safe against shorthand/invalid values) ──
   function hexToRgb(hex) {
-    const r = parseInt(hex.slice(1, 3), 16);
-    const g = parseInt(hex.slice(3, 5), 16);
-    const b = parseInt(hex.slice(5, 7), 16);
-    return { r, g, b };
+    if (typeof hex !== 'string') return { r: 167, g: 139, b: 250 };
+    const clean = hex.trim().replace(/^#/, '');
+    if (clean.length === 3) {
+      const r = parseInt(clean[0] + clean[0], 16);
+      const g = parseInt(clean[1] + clean[1], 16);
+      const b = parseInt(clean[2] + clean[2], 16);
+      if (!isNaN(r) && !isNaN(g) && !isNaN(b)) return { r, g, b };
+    } else if (clean.length >= 6) {
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      if (!isNaN(r) && !isNaN(g) && !isNaN(b)) return { r, g, b };
+    }
+    return { r: 167, g: 139, b: 250 };
   }
 
   function rgba(hex, alpha) {
     const { r, g, b } = hexToRgb(hex);
     return `rgba(${r},${g},${b},${alpha})`;
+  }
+
+  // ── Object-fit: cover helper for images and videos ──
+  function drawImageCover(targetCtx, media, dx, dy, dw, dh) {
+    const mw = media.videoWidth || media.naturalWidth || media.width;
+    const mh = media.videoHeight || media.naturalHeight || media.height;
+    if (!mw || !mh) return;
+    const mAspect = mw / mh;
+    const dAspect = dw / dh;
+    let sx = 0, sy = 0, sw = mw, sh = mh;
+    if (mAspect > dAspect) {
+      sw = mh * dAspect;
+      sx = (mw - sw) / 2;
+    } else {
+      sh = mw / dAspect;
+      sy = (mh - sh) / 2;
+    }
+    targetCtx.drawImage(media, sx, sy, sw, sh, dx, dy, dw, dh);
   }
 
   // ══════════════════════════════════════════
@@ -253,7 +333,6 @@ export function createRenderer(canvas) {
   function drawBackground() {
     const blurAmount = config.bgBlur ?? 60;
     const bgBrightness = config.bgBrightness ?? 0.3;
-    const filterStr = `blur(${blurAmount}px) brightness(${bgBrightness}) saturate(1.4)`;
 
     // Draw blurred background from source
     const bgZoom = config.bgZoom ?? 1;
@@ -268,19 +347,33 @@ export function createRenderer(canvas) {
       ctx.fillStyle = config.bgColor || '#0d0d1a';
       ctx.fillRect(0, 0, W, H);
     } else if (bgType === 'image' && bgImg) {
-      bgCtx.drawImage(bgImg, 0, 0, 540, 960);
-      ctx.save();
-      ctx.filter = filterStr;
-      ctx.drawImage(bgOffscreen, bgDrawX, bgDrawY, bgDrawW, bgDrawH);
-      ctx.filter = 'none';
-      ctx.restore();
+      // Cache static blurred background so blur(60px) runs ONLY when params/image change
+      const cacheKey = `${bgImg.src}|${blurAmount}|${bgBrightness}|${bgZoom}|${bgPanX}|${bgPanY}`;
+      if (bgImageCacheKey !== cacheKey) {
+        bgCtx.clearRect(0, 0, 540, 960);
+        drawImageCover(bgCtx, bgImg, 0, 0, 540, 960);
+        bgImageCacheCtx.save();
+        bgImageCacheCtx.fillStyle = '#06060c';
+        bgImageCacheCtx.fillRect(0, 0, W, H);
+        bgImageCacheCtx.filter = `blur(${blurAmount}px) brightness(${bgBrightness}) saturate(1.4)`;
+        bgImageCacheCtx.drawImage(bgOffscreen, bgDrawX, bgDrawY, bgDrawW, bgDrawH);
+        bgImageCacheCtx.filter = 'none';
+        bgImageCacheCtx.restore();
+        bgImageCacheKey = cacheKey;
+      }
+      ctx.drawImage(bgImageCache, 0, 0);
     } else if (bgType === 'video' && bgVideo && bgVideo.readyState >= 2) {
-      bgCtx.drawImage(bgVideo, 0, 0, 540, 960);
-      ctx.save();
-      ctx.filter = filterStr;
-      ctx.drawImage(bgOffscreen, bgDrawX, bgDrawY, bgDrawW, bgDrawH);
-      ctx.filter = 'none';
-      ctx.restore();
+      // Blur at half-resolution (540×960) with cover aspect ratio (~4x faster than full-res blur)
+      bgCtx.clearRect(0, 0, 540, 960);
+      drawImageCover(bgCtx, bgVideo, 0, 0, 540, 960);
+      bgBlurCtx.save();
+      bgBlurCtx.fillStyle = '#06060c';
+      bgBlurCtx.fillRect(0, 0, 540, 960);
+      bgBlurCtx.filter = `blur(${blurAmount * 0.5}px) brightness(${bgBrightness}) saturate(1.4)`;
+      bgBlurCtx.drawImage(bgOffscreen, -20, -20, 580, 1000);
+      bgBlurCtx.filter = 'none';
+      bgBlurCtx.restore();
+      ctx.drawImage(bgBlurOffscreen, bgDrawX, bgDrawY, bgDrawW, bgDrawH);
     } else {
       // Default gradient background
       ctx.fillStyle = '#06060c';
@@ -315,15 +408,17 @@ export function createRenderer(canvas) {
     const { bass, mid, treble } = bands;
     const energy = bass * 0.5 + mid * 0.3 + treble * 0.2;
 
-    // Update blob points
-    blobPoints.forEach((p, i) => {
+    // Update blob points (framerate-independent)
+    const frameScale = Math.min(dt * 60, 2.5);
+    const damping = Math.pow(0.90, frameScale);
+    blobPoints.forEach((p) => {
       const targetRadius = 420
         + bass * 90 * Math.sin(time * 1.8 + p.baseOffset)
         + mid * 55 * Math.cos(time * 2.5 + p.baseOffset * 1.5)
         + treble * 30 * Math.sin(time * 4 + p.baseOffset * 2.2);
 
-      p.velocity = (p.velocity + (targetRadius - p.radius) * 0.05) * 0.90;
-      p.radius += p.velocity;
+      p.velocity = (p.velocity + (targetRadius - p.radius) * 0.05 * frameScale) * damping;
+      p.radius += p.velocity * frameScale;
     });
 
     ctx.save();
@@ -398,7 +493,8 @@ export function createRenderer(canvas) {
 
     if (isPlaying) {
       const speed = config.vinylSpeed ?? 1;
-      rotation += (0.012 + bass * 0.005) * speed;
+      const frameScale = dt * 60;
+      rotation += (0.012 + bass * 0.005) * speed * frameScale;
     }
 
     // Configurable values with defaults
@@ -479,14 +575,14 @@ export function createRenderer(canvas) {
     if (coverImg) {
       ctx.save();
       ctx.clip();
-      // Configurable zoom + pan for cover art inside the label
+      // Configurable zoom + pan for cover art inside the label (aspect-ratio preserved)
       const coverZoom = config.coverZoom ?? 1;
       const coverPanX = config.coverPanX ?? 0;
       const coverPanY = config.coverPanY ?? 0;
       const drawSize = labelR * 2 * coverZoom;
       const drawX = -drawSize / 2 + coverPanX;
       const drawY = -drawSize / 2 + coverPanY;
-      ctx.drawImage(coverImg, drawX, drawY, drawSize, drawSize);
+      drawImageCover(ctx, coverImg, drawX, drawY, drawSize, drawSize);
       ctx.restore();
 
       // Label border
@@ -537,12 +633,14 @@ export function createRenderer(canvas) {
 
     const { bass, mid, treble } = bands;
     const energy = bass * 0.5 + mid * 0.3 + treble * 0.2;
+    const frameScale = Math.min(dt * 60, 2.5);
+    const burstDrag = Math.pow(0.97, frameScale);
 
     particles.forEach(p => {
-      // Physics
-      p.x += p.vx + Math.sin(time * 0.8 + p.phase) * 0.3;
-      p.y += p.vy - energy * 2;
-      p.phase += 0.01;
+      // Physics (framerate-independent)
+      p.x += (p.vx + Math.sin(time * 0.8 + p.phase) * 0.3) * frameScale;
+      p.y += (p.vy - energy * 2) * frameScale;
+      p.phase += 0.01 * frameScale;
 
       const sizeBoost = 1 + bass * 3;
       const opBoost = Math.min(1, p.opacity + energy * 0.3);
@@ -572,11 +670,11 @@ export function createRenderer(canvas) {
     // Burst particles (short-lived, from beat)
     ctx.save();
     burstParticles = burstParticles.filter(p => {
-      p.x  += p.vx;
-      p.y  += p.vy;
-      p.vy += 0.15; // gravity
-      p.vx *= 0.97;
-      p.life -= p.decay;
+      p.x  += p.vx * frameScale;
+      p.y  += p.vy * frameScale;
+      p.vy += 0.15 * frameScale; // gravity
+      p.vx *= burstDrag;
+      p.life -= p.decay * frameScale;
       if (p.life <= 0) return false;
 
       const sz = p.size * p.life;
@@ -1191,7 +1289,7 @@ export function createRenderer(canvas) {
       ctx.beginPath();
       ctx.rect(photoX, photoY, photoSize, photoSize);
       ctx.clip();
-      ctx.drawImage(img, photoX, photoY, photoSize, photoSize);
+      drawImageCover(ctx, img, photoX, photoY, photoSize, photoSize);
       ctx.fillStyle = 'rgba(160,100,40,0.07)';
       ctx.fillRect(photoX, photoY, photoSize, photoSize);
       ctx.restore();
@@ -1268,14 +1366,15 @@ export function createRenderer(canvas) {
       const value = Math.pow(rawValue, 0.6);
       const barH = value * maxBarH;
 
-      // Update peak dot with gravity
+      // Update peak dot with gravity (framerate-independent)
       const peak = peakDots[i];
+      const frameScale = Math.min(dt * 60, 2.5);
       if (barH > peak.height) {
         peak.height = barH;
         peak.vel = 0;
       } else {
-        peak.vel += 0.18;
-        peak.height = Math.max(0, peak.height - peak.vel);
+        peak.vel += 0.18 * frameScale;
+        peak.height = Math.max(0, peak.height - peak.vel * frameScale);
       }
 
       if (barH < 2 && peak.height < 2) continue;
@@ -1374,13 +1473,6 @@ export function createRenderer(canvas) {
   }
 
   // ══════════════════════════════════════════
-  // GAMEPLAY VIDEO WINDOW
-  // ══════════════════════════════════════════
-
-  // Gameplay video is now drawn inside drawGlassCard
-  function drawGameplayWindow() {}
-
-  // ══════════════════════════════════════════
   // BEAT FLASH
   // ══════════════════════════════════════════
 
@@ -1415,15 +1507,8 @@ export function createRenderer(canvas) {
   function drawRetroOverlay() {
     if (!config.showScanlines) return;
 
-    // ── Scanlines (every 3px, very subtle) ──
-    ctx.save();
-    ctx.globalAlpha = 0.04;
-    for (let y = 0; y < H; y += 3) {
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, y, W, 1);
-    }
-    ctx.globalAlpha = 1;
-    ctx.restore();
+    // ── Scanlines (pre-rendered offscreen, single blit instead of 640 fillRects/frame) ──
+    ctx.drawImage(scanlinesCanvas, 0, 0);
 
     // ── Film grain (noise texture) ──
     ctx.save();
@@ -1460,59 +1545,6 @@ export function createRenderer(canvas) {
     crtVig.addColorStop(1, 'rgba(0,0,0,0.25)');
     ctx.fillStyle = crtVig;
     ctx.fillRect(0, 0, W, H);
-  }
-
-  // ══════════════════════════════════════════
-  // TIME COUNTER / PROGRESS BAR
-  // ══════════════════════════════════════════
-
-  function drawTimeCounter() {
-    if (!isPlaying || audioDuration <= 0) return;
-
-    const font = config.cardFont || "'Outfit', sans-serif";
-
-    // Format time as M:SS
-    const formatTime = (s) => {
-      const m = Math.floor(s / 60);
-      const sec = Math.floor(s % 60);
-      return `${m}:${sec.toString().padStart(2, '0')}`;
-    };
-
-    const progress = Math.min(audioCurrentTime / audioDuration, 1);
-
-    // Progress bar at bottom of vinyl area
-    const barY = H - (config.cardHeight || CARD_H) - 50;
-    const barX = 80;
-    const barW = W - 160;
-    const barH = 4;
-
-    // Background track
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.beginPath();
-    ctx.roundRect(barX, barY, barW, barH, 2);
-    ctx.fill();
-
-    // Progress fill
-    ctx.fillStyle = rgba(config.accentColor, 0.6);
-    ctx.beginPath();
-    ctx.roundRect(barX, barY, barW * progress, barH, 2);
-    ctx.fill();
-
-    // Dot at current position
-    ctx.beginPath();
-    ctx.arc(barX + barW * progress, barY + 2, 6, 0, Math.PI * 2);
-    ctx.fillStyle = config.accentColor;
-    ctx.fill();
-
-    // Time text
-    ctx.fillStyle = 'rgba(255,255,255,0.4)';
-    ctx.font = `400 16px ${font}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText(formatTime(audioCurrentTime), barX, barY + 12);
-
-    ctx.textAlign = 'right';
-    ctx.fillText(formatTime(audioDuration), barX + barW, barY + 12);
   }
 
   // ══════════════════════════════════════════
@@ -2061,16 +2093,23 @@ export function createRenderer(canvas) {
   function drawFade() {
     if (fadeMode === 'none') return;
 
+    if (fadeMode === 'hold-black') {
+      ctx.fillStyle = 'rgb(6, 6, 12)';
+      ctx.fillRect(0, 0, W, H);
+      return;
+    }
+
     const elapsed = time - fadeStart;
-    const t = Math.min(elapsed / FADE_DURATION, 1);
+    const t = Math.min(elapsed / Math.max(0.01, fadeDuration), 1);
 
     if (fadeMode === 'in') {
       fadeAlpha = 1 - easeOutCubic(t);
+      if (t >= 1) { fadeMode = 'none'; fadeAlpha = 0; }
     } else if (fadeMode === 'out') {
       fadeAlpha = easeInCubic(t);
+      // Stay black once fade-out completes so the final frame never flashes back to full brightness
+      if (t >= 1) { fadeMode = 'hold-black'; fadeAlpha = 1; }
     }
-
-    if (t >= 1) fadeMode = 'none';
 
     if (fadeAlpha > 0.001) {
       ctx.fillStyle = `rgba(6, 6, 12, ${fadeAlpha})`;
@@ -2123,6 +2162,9 @@ export function createRenderer(canvas) {
   let lastTimestamp = 0;
   let dt = 0; // module-level so draw functions (drawBeatFlash etc.) can access it
   let captureStreamTrack = null; // for manual frame signaling
+  let onFrameCallback = null; // runs every tick (both rAF preview AND setInterval background export)
+
+  function setOnFrame(fn) { onFrameCallback = fn; }
 
   function render() {
     // Always reschedule first so a draw error never kills the loop
@@ -2134,6 +2176,12 @@ export function createRenderer(canvas) {
     dt = Math.min((now - lastTimestamp) / 1000, 0.05);
     lastTimestamp = now;
     time += dt;
+
+    // Run audio sampling / beat detection / progress sync inside the active loop
+    // so exports stay 60fps audio-reactive even when the window is minimized.
+    if (onFrameCallback) {
+      try { onFrameCallback(dt); } catch (e) { console.error('[Renderer] onFrame error:', e); }
+    }
 
     // Intro progress (vinyl zoom-in)
     if (startTime === null) startTime = time;
@@ -2176,7 +2224,6 @@ export function createRenderer(canvas) {
       drawVinyl();
       drawParticles();
       drawBeatFlash();
-      drawGameplayWindow();
       drawGlassCard();
       drawRetroOverlay();
       drawColorFilter();
@@ -2289,6 +2336,8 @@ export function createRenderer(canvas) {
     setWatermark,
     startFadeIn,
     startFadeOut,
+    resetFade,
+    setOnFrame,
     triggerBeat,
     triggerBeatSyncEffect,
     resetHookIntro,

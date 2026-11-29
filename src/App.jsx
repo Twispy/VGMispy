@@ -20,6 +20,26 @@ function describeAnthropicError(e) {
 }
 export { STYLE_TEMPLATES } from './styleTemplates';
 
+// Keys kept strictly in localStorage — never written to project .json / autosave
+// and never overwritten when loading a project file.
+const CREDENTIAL_KEYS = ['elevenLabsKey', 'twitchClientId', 'twitchClientSecret', 'anthropicApiKey'];
+function stripCredentials(cfg) {
+  if (!cfg) return {};
+  const copy = { ...cfg };
+  for (const k of CREDENTIAL_KEYS) delete copy[k];
+  return copy;
+}
+
+function guessMimeFromName(name = '') {
+  const ext = name.split('.').pop()?.toLowerCase() || '';
+  if (['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v'].includes(ext)) return `video/${ext === 'mov' ? 'quicktime' : ext}`;
+  if (['jpg', 'jpeg'].includes(ext)) return 'image/jpeg';
+  if (['png', 'webp', 'gif'].includes(ext)) return `image/${ext}`;
+  if (ext === 'svg') return 'image/svg+xml';
+  if (['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'opus'].includes(ext)) return `audio/${ext}`;
+  return '';
+}
+
 const DEFAULT_CONFIG = {
   trackTitle: 'Dire Dire Docks',
   artist: 'Koji Kondo',
@@ -149,9 +169,20 @@ export default function App() {
   const exporterRef = useRef(null);
   const bgVideoRef = useRef(null);
   const audioUrlRef = useRef(null);
-  const audioPathRef = useRef(null);  // real filesystem path (Electron File.path) — for batch export re-loading
+  const coverUrlRef = useRef(null);
+  const coverHttpUrlRef = useRef(null);
+  const bgUrlRef = useRef(null);
+  const gameplayUrlRef = useRef(null);
+  const watermarkUrlRef = useRef(null);
+  const gameImgUrlRef = useRef(null);
+  const audioPathRef = useRef(null);  // real filesystem path (Electron File.path) — for batch export & project reload
   const coverPathRef = useRef(null);
-  const bandsLoopRef = useRef(null);
+  const bgPathRef = useRef(null);
+  const gameplayPathRef = useRef(null);
+  const watermarkPathRef = useRef(null);
+  const fadeOutTimerRef = useRef(null);
+  const ttsExportElRef = useRef(null);
+  const isExportingRef = useRef(false);
   const configRef = useRef(config);
   const beatStateRef = useRef({ history: new Float32Array(60), idx: 0, lastBeat: 0 });
 
@@ -216,14 +247,13 @@ export default function App() {
     analyzerRef.current = createAudioAnalyzer();
     exporterRef.current = createExporter();
 
-    // Audio bands + frequency data + time → renderer loop
-    function updateBands() {
+    // Audio bands + frequency data + time → driven by renderer's active loop
+    // (works in both rAF preview AND setInterval 60fps export when window is minimized)
+    renderer.setOnFrame(() => {
       if (analyzerRef.current) {
-        const bands = analyzerRef.current.getBands();
-        const freq = analyzerRef.current.getFrequencyData();
-        const timeData = analyzerRef.current.getTimeDomainData();
+        const { bands, freqData, timeData } = analyzerRef.current.sample();
         renderer.setBands(bands);
-        renderer.setFreqData(freq);
+        renderer.setFreqData(freqData);
         renderer.setTimeDomainData(timeData);
 
         // Beat detection — transient: fast avg vs slow avg
@@ -258,7 +288,7 @@ export default function App() {
           }
         }
       }
-      // Send audio time for canvas progress ring
+      // Send audio time for timed effects & UI progress bars
       if (audioRef.current && !isNaN(audioRef.current.duration)) {
         const ct = audioRef.current.currentTime || 0;
         const dur = audioRef.current.duration || 0;
@@ -286,8 +316,8 @@ export default function App() {
           }
         }
       }
-      // Preview loop: jump back to exportStart when reaching exportEnd
-      if (loopPreviewRef.current && audioRef.current && !isNaN(audioRef.current.duration)) {
+      // Preview loop: jump back to exportStart when reaching exportEnd (disabled during export)
+      if (!isExportingRef.current && loopPreviewRef.current && audioRef.current && !isNaN(audioRef.current.duration)) {
         const end = configRef.current.exportEnd || 0;
         const start = configRef.current.exportStart || 0;
         if (end > start && audioRef.current.currentTime >= end) {
@@ -297,10 +327,7 @@ export default function App() {
           if (triggerHookTTSRef.current) triggerHookTTSRef.current();
         }
       }
-
-      bandsLoopRef.current = requestAnimationFrame(updateBands);
-    }
-    updateBands();
+    });
 
     // Style the canvas to fit the preview area (scaled down from 1080×1920)
     function resizeCanvas() {
@@ -330,10 +357,15 @@ export default function App() {
     window.addEventListener('resize', resizeCanvas);
 
     return () => {
+      renderer.setOnFrame(null);
       renderer.stop();
-      cancelAnimationFrame(bandsLoopRef.current);
+      if (fadeOutTimerRef.current) clearTimeout(fadeOutTimerRef.current);
       window.removeEventListener('resize', resizeCanvas);
       canvas.remove();
+      // Revoke any allocated blob URLs on unmount
+      [audioUrlRef, coverUrlRef, bgUrlRef, gameplayUrlRef, watermarkUrlRef, gameImgUrlRef].forEach(ref => {
+        if (ref.current) { URL.revokeObjectURL(ref.current); ref.current = null; }
+      });
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -384,8 +416,8 @@ export default function App() {
 
 
   // Returns a Promise that resolves once loadedmetadata fires — lets the
-  // batch export queue await the audio actually being ready before exporting.
-  const handleLoadAudio = useCallback((file) => new Promise((resolve) => {
+  // batch export queue and project loader await the audio actually being ready.
+  const handleLoadAudio = useCallback((file, explicitPath = null, opts = {}) => new Promise((resolve) => {
     // Clean up previous audio element
     if (audioRef.current) {
       audioRef.current.pause();
@@ -395,45 +427,55 @@ export default function App() {
 
     const url = URL.createObjectURL(file);
     audioUrlRef.current = url;
-    audioPathRef.current = file.path || null; // Electron exposes .path on File — used to reload this file later (batch queue)
+    audioPathRef.current = explicitPath || file.path || null; // Electron exposes .path on File — used to reload later (batch queue / project)
     setAudioName(file.name);
     setIsPlaying(false);
+    setNormGain(1);
 
     // Auto-fill track title / game / artist / year from the filename, but
     // only for fields still at their untouched default — never clobber
-    // info the user already typed in.
-    const parsed = parseAudioFilename(file.name);
-    setConfig(prev => {
-      const next = { ...prev };
-      if (parsed.trackTitle && (!prev.trackTitle || prev.trackTitle === DEFAULT_CONFIG.trackTitle)) next.trackTitle = parsed.trackTitle;
-      if (parsed.gameName && (!prev.gameName || prev.gameName === DEFAULT_CONFIG.gameName)) next.gameName = parsed.gameName;
-      if (parsed.artist && (!prev.artist || prev.artist === DEFAULT_CONFIG.artist)) next.artist = parsed.artist;
-      if (parsed.gameYear && (!prev.gameYear || prev.gameYear === DEFAULT_CONFIG.gameYear)) next.gameYear = parsed.gameYear;
-      return next;
-    });
+    // info the user already typed in (or when reloading a saved project/batch item).
+    if (!opts.preserveConfig) {
+      const parsed = parseAudioFilename(file.name);
+      setConfig(prev => {
+        const next = { ...prev };
+        if (parsed.trackTitle && (!prev.trackTitle || prev.trackTitle === DEFAULT_CONFIG.trackTitle)) next.trackTitle = parsed.trackTitle;
+        if (parsed.gameName && (!prev.gameName || prev.gameName === DEFAULT_CONFIG.gameName)) next.gameName = parsed.gameName;
+        if (parsed.artist && (!prev.artist || prev.artist === DEFAULT_CONFIG.artist)) next.artist = parsed.artist;
+        if (parsed.gameYear && (!prev.gameYear || prev.gameYear === DEFAULT_CONFIG.gameYear)) next.gameYear = parsed.gameYear;
+        return next;
+      });
+    }
 
-    // Create fresh audio element
+    // Create fresh audio element and connect immediately (safe for batch export)
     const audio = new Audio();
     audio.crossOrigin = 'anonymous';
     audio.src = url;
-    audio.addEventListener('canplay', () => {
-      analyzerRef.current.connect(audio);
-    }, { once: true });
+    analyzerRef.current.connect(audio);
     audio.addEventListener('loadedmetadata', () => {
       const dur = Math.floor(audio.duration);
       setAudioDuration(dur);
-      // Auto-set export end to full track duration
-      setConfig(prev => ({ ...prev, exportEnd: dur }));
+      if (!opts.preserveConfig) {
+        // Auto-set export end to full track duration
+        setConfig(prev => ({ ...prev, exportEnd: dur }));
+      }
       resolve(dur);
     });
+    audio.addEventListener('error', () => resolve(0), { once: true });
     audio.addEventListener('ended', () => setIsPlaying(false));
     audioRef.current = audio;
 
-    // Generate waveform in an isolated Worker — OOM stays in the Worker thread
+    // Generate waveform + compute peak for -1 dBFS normalization in an isolated Worker
     setWaveformData(null);
     const worker = new Worker(new URL('./engine/waveform.worker.js', import.meta.url));
     worker.onmessage = ({ data }) => {
       if (data.bars) setWaveformData(data.bars);
+      if (data.peak && data.peak > 0) {
+        const TARGET_PEAK = Math.pow(10, -1 / 20); // -1 dBFS
+        setNormGain(Math.min(TARGET_PEAK / data.peak, 4.0)); // cap at +12 dB
+      } else {
+        setNormGain(1);
+      }
       worker.terminate();
     };
     worker.onerror = () => worker.terminate();
@@ -445,68 +487,6 @@ export default function App() {
     reader.onerror = () => worker.terminate();
     reader.readAsArrayBuffer(file);
   }), []);
-
-  async function generateWaveform(file) {
-    try {
-      // Read file as ArrayBuffer using FileReader (safer than file.arrayBuffer() in Electron)
-      const arrayBuffer = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('FileReader failed'));
-        reader.readAsArrayBuffer(file);
-      });
-
-      // Decode audio data in a temporary context
-      const tempCtx = new AudioContext();
-      let audioBuffer;
-      try {
-        audioBuffer = await tempCtx.decodeAudioData(arrayBuffer);
-      } catch (decodeErr) {
-        console.warn('decodeAudioData failed:', decodeErr);
-        tempCtx.close().catch(() => {});
-        setWaveformData(null);
-        return;
-      }
-
-      // Compute peak across all channels for normalization
-      let peak = 0;
-      for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-        const ch = audioBuffer.getChannelData(c);
-        for (let i = 0; i < ch.length; i++) {
-          const abs = Math.abs(ch[i]);
-          if (abs > peak) peak = abs;
-        }
-      }
-      if (peak > 0) {
-        const TARGET_PEAK = Math.pow(10, -1 / 20); // -1 dBFS
-        setNormGain(Math.min(TARGET_PEAK / peak, 4.0)); // cap at +12 dB
-      }
-
-      const rawData = audioBuffer.getChannelData(0);
-      tempCtx.close().catch(() => {});
-
-      // Downsample to ~200 bars
-      const numBars = 200;
-      const blockSize = Math.floor(rawData.length / numBars);
-      if (blockSize === 0) { setWaveformData(null); return; }
-
-      const bars = [];
-      for (let i = 0; i < numBars; i++) {
-        let sum = 0;
-        const start = i * blockSize;
-        for (let j = 0; j < blockSize; j++) {
-          sum += Math.abs(rawData[start + j] || 0);
-        }
-        bars.push(sum / blockSize);
-      }
-      const max = Math.max(...bars);
-      if (max === 0) { setWaveformData(null); return; }
-      setWaveformData(bars.map(b => b / max));
-    } catch (e) {
-      console.warn('Waveform generation failed:', e);
-      setWaveformData(null);
-    }
-  }
 
   const generateElevenLabsVoice = useCallback(async () => {
     const cfg = configRef.current;
@@ -593,6 +573,9 @@ export default function App() {
     analyzerRef.current.resume();
 
     if (audio.paused) {
+      analyzerRef.current.resetFades();
+      analyzerRef.current.duckGain(1.0, 0.05);
+      rendererRef.current?.resetFade();
       rendererRef.current?.resetHookIntro();
       audio.play().then(() => {
         setIsPlaying(true);
@@ -610,23 +593,31 @@ export default function App() {
   // ══════════════════════════════════════════
   // COVER ART
   // ══════════════════════════════════════════
-  const handleLoadWatermark = useCallback((file) => {
+  const handleLoadWatermark = useCallback((file, explicitPath = null) => {
+    if (watermarkUrlRef.current) URL.revokeObjectURL(watermarkUrlRef.current);
     const url = URL.createObjectURL(file);
+    watermarkUrlRef.current = url;
+    watermarkPathRef.current = explicitPath || file.path || null;
     rendererRef.current?.setWatermark(url);
   }, []);
 
-  const handleLoadCover = useCallback((file) => {
+  const handleLoadCover = useCallback((file, explicitPath = null) => {
+    if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
     const url = URL.createObjectURL(file);
-    rendererRef.current?.setCoverArt(url);
+    coverUrlRef.current = url;
+    coverHttpUrlRef.current = null;
+    coverPathRef.current = explicitPath || file.path || null;
     setCoverName(file.name);
-    coverPathRef.current = file.path || null;
+    return rendererRef.current?.setCoverArt(url);
   }, []);
 
   // ══════════════════════════════════════════
   // GAME IMAGE (card thumbnail)
   // ══════════════════════════════════════════
   const handleLoadGameImage = useCallback((file) => {
+    if (gameImgUrlRef.current) URL.revokeObjectURL(gameImgUrlRef.current);
     const url = URL.createObjectURL(file);
+    gameImgUrlRef.current = url;
     rendererRef.current?.setGameImage(url);
     setGameImageName(file.name);
   }, []);
@@ -678,8 +669,11 @@ export default function App() {
     };
   }, [config.bgTrimEnd]);
 
-  const handleLoadGameplay = useCallback((file) => {
+  const handleLoadGameplay = useCallback((file, explicitPath = null, opts = {}) => {
+    if (gameplayUrlRef.current) URL.revokeObjectURL(gameplayUrlRef.current);
     const url = URL.createObjectURL(file);
+    gameplayUrlRef.current = url;
+    gameplayPathRef.current = explicitPath || file.path || null;
     setGameplayName(file.name);
 
     if (gameplayVideoRef.current) {
@@ -696,9 +690,11 @@ export default function App() {
     video.addEventListener('loadedmetadata', () => {
       const dur = video.duration;
       setGameplayDuration(dur);
-      // auto-set trim end to full duration on first load
-      setConfig(prev => ({ ...prev, gameplayTrimEnd: dur }));
-      gameplayTrimRef.current = { start: 0, end: dur };
+      if (!opts.preserveConfig) {
+        // auto-set trim end to full duration on first load
+        setConfig(prev => ({ ...prev, gameplayTrimEnd: dur }));
+        gameplayTrimRef.current = { start: 0, end: dur };
+      }
     });
 
     video.addEventListener('timeupdate', () => {
@@ -722,12 +718,18 @@ export default function App() {
   // ══════════════════════════════════════════
   // BACKGROUND
   // ══════════════════════════════════════════
-  const handleLoadBackground = useCallback((file) => {
+  const handleLoadBackground = useCallback((file, explicitPath = null, opts = {}) => {
+    if (bgUrlRef.current) URL.revokeObjectURL(bgUrlRef.current);
     const url = URL.createObjectURL(file);
+    bgUrlRef.current = url;
+    bgPathRef.current = explicitPath || file.path || null;
     setBgName(file.name);
-    setConfig(prev => ({ ...prev, bgMode: 'file' }));
+    if (!opts.preserveConfig) {
+      setConfig(prev => ({ ...prev, bgMode: 'file' }));
+    }
 
-    if (file.type.startsWith('video')) {
+    const mime = file.type || guessMimeFromName(file.name);
+    if (mime.startsWith('video')) {
       bgFileRef.current = { url, type: 'video' };
       // Create video element for background
       if (bgVideoRef.current) {
@@ -744,8 +746,10 @@ export default function App() {
       video.addEventListener('loadedmetadata', () => {
         const dur = video.duration;
         setBgDuration(dur);
-        setConfig(prev => ({ ...prev, bgTrimEnd: dur }));
-        bgTrimRef.current = { start: 0, end: dur };
+        if (!opts.preserveConfig) {
+          setConfig(prev => ({ ...prev, bgTrimEnd: dur }));
+          bgTrimRef.current = { start: 0, end: dur };
+        }
       });
 
       video.addEventListener('timeupdate', () => {
@@ -774,8 +778,14 @@ export default function App() {
   // EXPORT
   // ══════════════════════════════════════════
   const handleCancelExport = useCallback(() => {
+    if (fadeOutTimerRef.current) { clearTimeout(fadeOutTimerRef.current); fadeOutTimerRef.current = null; }
+    if (ttsExportElRef.current) { try { ttsExportElRef.current.pause(); } catch (_) {} ttsExportElRef.current = null; }
+    isExportingRef.current = false;
     exporterRef.current?.cancelExport();
     audioRef.current?.pause();
+    analyzerRef.current?.resetFades();
+    analyzerRef.current?.duckGain(1.0, 0.05);
+    rendererRef.current?.resetFade();
     setIsPlaying(false);
   }, []);
 
@@ -790,21 +800,23 @@ export default function App() {
     }
   }, [waveformData, audioDuration, config.exportStart, config.exportEnd]);
 
-  // opts: { outputPath, silent, onDone } — used by the batch export queue to
+  // opts: { outputPath, silent, configOverride, onDone } — used by the batch export queue to
   // write directly to a known path with no blocking dialogs/alerts/confirms,
-  // and to be notified when the export has actually finished (not just started).
+  // with an explicit config snapshot (never stale closure) and completion callback.
   const handleExport = useCallback(async (opts = {}) => {
     const renderer = rendererRef.current;
     const audio = audioRef.current;
+    const cfg = opts.configOverride || configRef.current;
 
     if (!renderer) return;
     if (!audio) {
       if (!opts.silent) alert('Charge un fichier audio d\'abord !');
+      opts.onDone?.({ success: false, error: 'No audio loaded' });
       return;
     }
 
     if (!opts.silent) {
-      const warnings = getExportWarnings(config, { coverName, audioDuration, defaults: DEFAULT_CONFIG });
+      const warnings = getExportWarnings(cfg, { coverName, audioDuration, defaults: DEFAULT_CONFIG });
       if (warnings.length > 0) {
         const proceed = window.confirm(
           "⚠️ Avant d'exporter :\n\n" + warnings.map(w => '• ' + w).join('\n') + '\n\nExporter quand même ?'
@@ -813,20 +825,28 @@ export default function App() {
       }
     }
 
-    const startTime = config.exportStart || 0;
-    const endTime = config.exportEnd || 30;
+    const startTime = cfg.exportStart || 0;
+    const endTime = cfg.exportEnd || audioDuration || 30;
     const duration = Math.max(1, endTime - startTime);
+    const fadeInDur = Math.max(0, cfg.exportFadeIn || 0);
+    const fadeOutDur = Math.max(0, cfg.exportFadeOut || 0);
 
+    // Ensure renderer & configRef reflect cfg before recording starts
+    configRef.current = cfg;
+    renderer.setConfig(cfg);
+
+    isExportingRef.current = true;
     setIsExporting(true);
     setExportProgress(0);
     setExportStartTime(Date.now());
 
     // Pre-generate ElevenLabs TTS and connect a fresh Audio element to the export stream
     let ttsExportEl = null;
-    if (config.showHookIntro && config.hookTTS && config.hookTTSProvider === 'elevenlabs') {
+    if (cfg.showHookIntro && cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs') {
       const url = await generateElevenLabsVoice();
       if (url) {
         ttsExportEl = analyzerRef.current.connectFreshAudioForExport(url);
+        ttsExportElRef.current = ttsExportEl;
       }
     }
 
@@ -835,17 +855,20 @@ export default function App() {
     const audioStream = analyzerRef.current.getExportStream();
 
     exporterRef.current.setCleanup(() => {
+      if (fadeOutTimerRef.current) { clearTimeout(fadeOutTimerRef.current); fadeOutTimerRef.current = null; }
+      if (ttsExportElRef.current) { try { ttsExportElRef.current.pause(); } catch (_) {} ttsExportElRef.current = null; }
       renderer.stopStream();
+      renderer.resetFade();
+      analyzerRef.current?.resetFades();
+      analyzerRef.current?.duckGain(1.0, 0.05);
     });
 
-    // Start playback at the chosen start time
+    // Reset animations/fades and start playback at the chosen start time
+    renderer.resetFade();
+    renderer.resetHookIntro();
     audio.currentTime = startTime;
     await analyzerRef.current.resume();
-    analyzerRef.current.scheduleFades(
-      config.exportFadeIn || 0,
-      config.exportFadeOut || 0,
-      duration
-    );
+    analyzerRef.current.scheduleFades(fadeInDur, fadeOutDur, duration);
 
     // Wait for playback to actually start before recording — otherwise the
     // recorder can begin (and its duration countdown start ticking) before
@@ -856,8 +879,14 @@ export default function App() {
     } catch (e) {
       console.warn('[Export] audio.play failed:', e);
     }
+    renderer.setPlaying(true);
     setIsPlaying(true);
-    renderer.startFadeIn();
+
+    // Visual fade-in synced with audio fade-in (0 = no forced fade)
+    if (fadeInDur > 0) {
+      renderer.startFadeIn(fadeInDur);
+    }
+
     // Play TTS simultaneously with music start, duck music while speaking
     if (ttsExportEl) {
       analyzerRef.current.duckGain(0.15);
@@ -869,17 +898,23 @@ export default function App() {
 
     exporterRef.current.startExport(videoStream, audioStream, {
       duration,
-      format: config.exportFormat || 'mp4',
-      quality: config.exportQuality || 'high',
+      format: cfg.exportFormat || 'mp4',
+      quality: cfg.exportQuality || 'high',
       outputPath: opts.outputPath || null,
     }, {
       onProgress: (p) => setExportProgress(p),
       onPhase: (phase) => setExportPhase(phase),
       onComplete: (result) => {
+        if (fadeOutTimerRef.current) { clearTimeout(fadeOutTimerRef.current); fadeOutTimerRef.current = null; }
+        isExportingRef.current = false;
         setIsExporting(false);
         setExportPhase('');
         setExportStartTime(null);
         audio.pause();
+        renderer.setPlaying(false);
+        renderer.resetFade();
+        analyzerRef.current?.resetFades();
+        analyzerRef.current?.duckGain(1.0, 0.05);
         setIsPlaying(false);
         if (result.success) {
           console.log('Export complete:', result.path);
@@ -891,20 +926,20 @@ export default function App() {
       },
     });
 
-    // Schedule fade out near the end (now correctly relative to recording start)
-    setTimeout(() => {
-      renderer.startFadeOut();
-    }, (duration - 1.5) * 1000);
-  }, [config, coverName, audioDuration, generateElevenLabsVoice]);
+    // Visual fade-out synced with audio fade-out (only if fadeOutDur > 0)
+    if (fadeOutDur > 0 && duration > fadeOutDur) {
+      fadeOutTimerRef.current = setTimeout(() => {
+        renderer.startFadeOut(fadeOutDur);
+      }, Math.max(0, (duration - fadeOutDur) * 1000));
+    }
+  }, [coverName, audioDuration, generateElevenLabsVoice]);
 
   // ══════════════════════════════════════════
   // BATCH EXPORT QUEUE
   // ══════════════════════════════════════════
-  // Each queued item snapshots the current full config + the real filesystem
-  // paths for its audio/cover (Electron exposes .path on File objects), so it
-  // can be reloaded and exported unattended later. Background/gameplay/
-  // watermark are NOT per-item — they stay whatever is currently loaded and
-  // apply to every item in the run.
+  // Each queued item snapshots the current full config (without API keys) +
+  // the real filesystem path for its audio and local path / IGDB URL for its cover.
+  // Background/gameplay/watermark stay whatever is currently loaded.
   const [exportQueue, setExportQueue] = useState([]);
   const [queueRunning, setQueueRunning] = useState(false);
   const [queueProgress, setQueueProgress] = useState(null); // { index, total, name }
@@ -914,14 +949,17 @@ export default function App() {
       alert("Impossible d'ajouter à la file : le chemin du fichier audio est introuvable (recharge-le depuis le bouton Audio Track).");
       return;
     }
+    const cfg = configRef.current;
     setExportQueue(prev => [...prev, {
       id: `${Date.now()}-${Math.random()}`,
-      trackTitle: config.trackTitle || 'Sans titre',
-      config: { ...config },
+      trackTitle: cfg.trackTitle || 'Sans titre',
+      config: stripCredentials(cfg),
       audioPath: audioPathRef.current,
       coverPath: coverPathRef.current,
+      coverHttpUrl: coverHttpUrlRef.current,
+      coverName,
     }]);
-  }, [config]);
+  }, [coverName]);
 
   const handleRemoveFromQueue = useCallback((id) => {
     setExportQueue(prev => prev.filter(item => item.id !== id));
@@ -935,42 +973,65 @@ export default function App() {
     if (!folder) return;
 
     setQueueRunning(true);
-    const queue = exportQueue;
+    const queue = [...exportQueue];
+    const usedNames = new Map();
 
     for (let i = 0; i < queue.length; i++) {
       const item = queue[i];
       setQueueProgress({ index: i, total: queue.length, name: item.trackTitle });
 
       try {
-        // Reload the audio from its saved path and wait for it to be ready
+        // Reload the audio from its saved path and wait for metadata to be ready
         const audioRes = await window.electronAPI.readFile(item.audioPath);
         if (!audioRes.success) throw new Error('Audio introuvable : ' + item.audioPath);
-        // handleLoadAudio internally resets exportEnd to the full duration of
-        // whatever it just loaded — harmless here since we immediately apply
-        // this item's own config right after (which holds its correct, possibly
-        // user-trimmed, exportStart/exportEnd from when it was queued).
-        await handleLoadAudio(new File([audioRes.data], audioRes.name || 'audio.mp3'));
+        await handleLoadAudio(
+          new File([audioRes.data], audioRes.name || 'audio.mp3', { type: guessMimeFromName(audioRes.name) }),
+          item.audioPath,
+          { preserveConfig: true }
+        );
 
-        // Reload the cover, if this item had one (best-effort — doesn't block the export)
+        // Reload the cover (local file OR IGDB URL), or explicitly clear if this item had none
         if (item.coverPath) {
           const coverRes = await window.electronAPI.readFile(item.coverPath);
           if (coverRes.success) {
-            handleLoadCover(new File([coverRes.data], coverRes.name || 'cover.png'));
+            await handleLoadCover(
+              new File([coverRes.data], coverRes.name || 'cover.png', { type: guessMimeFromName(coverRes.name) }),
+              item.coverPath
+            );
+          } else {
+            await rendererRef.current?.setCoverArt(null);
+            setCoverName('');
           }
+        } else if (item.coverHttpUrl) {
+          coverPathRef.current = null;
+          coverHttpUrlRef.current = item.coverHttpUrl;
+          setCoverName(item.coverName || 'IGDB Cover');
+          await rendererRef.current?.setCoverArt(item.coverHttpUrl);
+        } else {
+          coverPathRef.current = null;
+          coverHttpUrlRef.current = null;
+          setCoverName('');
+          await rendererRef.current?.setCoverArt(null);
         }
 
-        // Apply this item's full config (title/artist/hook/timing/export range/etc.)
-        setConfig(item.config);
+        // Merge item config while keeping live API credentials intact
+        const mergedCfg = { ...configRef.current, ...stripCredentials(item.config) };
+        configRef.current = mergedCfg;
+        rendererRef.current?.setConfig(mergedCfg);
+        setConfig(mergedCfg);
 
-        // Give the cover image + React state a moment to settle before recording
-        await new Promise(r => setTimeout(r, 500));
+        // Give Web Audio / canvas one beat to settle before recording
+        await new Promise(r => setTimeout(r, 250));
 
-        const safeName = item.trackTitle.replace(/[^a-z0-9]+/gi, '-').toLowerCase() || 'vgm';
-        const ext = item.config.exportFormat === 'webm' ? 'webm' : 'mp4';
-        const outputPath = `${folder}\\${safeName}.${ext}`;
+        const baseName = item.trackTitle.replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'vgm';
+        const count = (usedNames.get(baseName) || 0) + 1;
+        usedNames.set(baseName, count);
+        const uniqueName = count === 1 ? baseName : `${baseName}-${count}`;
+        const ext = mergedCfg.exportFormat === 'webm' ? 'webm' : 'mp4';
+        const outputPath = `${folder}\\${uniqueName}.${ext}`;
 
         await new Promise((resolve) => {
-          handleExport({ outputPath, silent: true, onDone: resolve });
+          handleExport({ outputPath, silent: true, configOverride: mergedCfg, onDone: resolve });
         });
       } catch (e) {
         console.error('Échec export batch pour', item.trackTitle, e);
@@ -1019,48 +1080,124 @@ export default function App() {
   }, [waveformData, audioDuration]);
 
   // ══════════════════════════════════════════
-  // SAVE / LOAD PROJECT
+  // SAVE / LOAD PROJECT (credentials stripped, media paths saved for 1-click reload)
   // ══════════════════════════════════════════
+  const [recentProjects, setRecentProjects] = useState([]);
+
+  const refreshRecentProjects = useCallback(() => {
+    if (window.electronAPI?.isElectron) {
+      window.electronAPI.getRecentProjects().then(r => setRecentProjects(r || []));
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshRecentProjects();
+  }, [refreshRecentProjects]);
+
+  const restoreProjectMedia = useCallback(async (proj) => {
+    const mp = proj?.mediaPaths;
+    if (!mp || !window.electronAPI?.isElectron) return;
+
+    if (mp.audioPath) {
+      const res = await window.electronAPI.readFile(mp.audioPath);
+      if (res.success) {
+        await handleLoadAudio(
+          new File([res.data], res.name || proj.audioName || 'audio.mp3', { type: guessMimeFromName(res.name) }),
+          mp.audioPath,
+          { preserveConfig: true }
+        );
+      }
+    }
+    if (mp.coverPath) {
+      const res = await window.electronAPI.readFile(mp.coverPath);
+      if (res.success) {
+        await handleLoadCover(
+          new File([res.data], res.name || proj.coverName || 'cover.png', { type: guessMimeFromName(res.name) }),
+          mp.coverPath
+        );
+      }
+    } else if (mp.coverHttpUrl) {
+      coverPathRef.current = null;
+      coverHttpUrlRef.current = mp.coverHttpUrl;
+      setCoverName(proj.coverName || 'IGDB Cover');
+      await rendererRef.current?.setCoverArt(mp.coverHttpUrl);
+    }
+    if (mp.bgPath) {
+      const res = await window.electronAPI.readFile(mp.bgPath);
+      if (res.success) {
+        handleLoadBackground(
+          new File([res.data], res.name || proj.bgName || 'bg', { type: guessMimeFromName(res.name) }),
+          mp.bgPath,
+          { preserveConfig: true }
+        );
+      }
+    }
+    if (mp.gameplayPath) {
+      const res = await window.electronAPI.readFile(mp.gameplayPath);
+      if (res.success) {
+        handleLoadGameplay(
+          new File([res.data], res.name || proj.gameplayName || 'gameplay.mp4', { type: guessMimeFromName(res.name) }),
+          mp.gameplayPath,
+          { preserveConfig: true }
+        );
+      }
+    }
+    if (mp.watermarkPath) {
+      const res = await window.electronAPI.readFile(mp.watermarkPath);
+      if (res.success) {
+        handleLoadWatermark(
+          new File([res.data], res.name || 'watermark.png', { type: guessMimeFromName(res.name) }),
+          mp.watermarkPath
+        );
+      }
+    }
+  }, [handleLoadAudio, handleLoadCover, handleLoadBackground, handleLoadGameplay, handleLoadWatermark]);
+
   const handleSaveProject = useCallback(async () => {
     if (!window.electronAPI?.isElectron) return;
     const projectData = {
-      version: 5,
-      config,
+      version: 6,
+      config: stripCredentials(config),
       audioName,
       coverName,
       bgName,
       gameImageName,
       gameplayName,
+      mediaPaths: {
+        audioPath: audioPathRef.current,
+        coverPath: coverPathRef.current,
+        coverHttpUrl: coverHttpUrlRef.current,
+        bgPath: bgPathRef.current,
+        gameplayPath: gameplayPathRef.current,
+        watermarkPath: watermarkPathRef.current,
+      },
     };
     const result = await window.electronAPI.saveProject(projectData);
     if (result.success) {
       console.log('Project saved:', result.path);
+      refreshRecentProjects();
     }
-  }, [config, audioName, coverName, bgName, gameImageName, gameplayName]);
+  }, [config, audioName, coverName, bgName, gameImageName, gameplayName, refreshRecentProjects]);
 
   const handleLoadProject = useCallback(async () => {
     if (!window.electronAPI?.isElectron) return;
     const result = await window.electronAPI.loadProject();
     if (result.success && result.data) {
       const proj = result.data;
-      if (proj.config) setConfig(prev => ({ ...prev, ...proj.config }));
+      if (proj.config) setConfig(prev => ({ ...prev, ...stripCredentials(proj.config) }));
+      await restoreProjectMedia(proj);
+      refreshRecentProjects();
     }
-  }, []);
+  }, [restoreProjectMedia, refreshRecentProjects]);
 
   const handleLoadFromPath = useCallback(async (path) => {
     if (!window.electronAPI?.isElectron) return;
     const result = await window.electronAPI.loadProjectFromPath(path);
     if (result.success && result.data?.config) {
-      setConfig(prev => ({ ...prev, ...result.data.config }));
+      setConfig(prev => ({ ...prev, ...stripCredentials(result.data.config) }));
+      await restoreProjectMedia(result.data);
     }
-  }, []);
-
-  const [recentProjects, setRecentProjects] = useState([]);
-  useEffect(() => {
-    if (window.electronAPI?.isElectron) {
-      window.electronAPI.getRecentProjects().then(r => setRecentProjects(r || []));
-    }
-  }, []);
+  }, [restoreProjectMedia]);
 
   // ══════════════════════════════════════════
   // AUTO-SAVE / CRASH RECOVERY
@@ -1076,10 +1213,11 @@ export default function App() {
     });
   }, []);
 
-  const handleRestoreRecovery = useCallback(() => {
-    if (recoveryData?.config) setConfig(prev => ({ ...prev, ...recoveryData.config }));
+  const handleRestoreRecovery = useCallback(async () => {
+    if (recoveryData?.config) setConfig(prev => ({ ...prev, ...stripCredentials(recoveryData.config) }));
+    if (recoveryData) await restoreProjectMedia(recoveryData);
     setRecoveryData(null);
-  }, [recoveryData]);
+  }, [recoveryData, restoreProjectMedia]);
 
   const handleDismissRecovery = useCallback(() => {
     setRecoveryData(null);
@@ -1094,9 +1232,17 @@ export default function App() {
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = setTimeout(() => {
       window.electronAPI.autosaveProject({
-        version: 5,
-        config,
+        version: 6,
+        config: stripCredentials(config),
         audioName, coverName, bgName, gameImageName, gameplayName,
+        mediaPaths: {
+          audioPath: audioPathRef.current,
+          coverPath: coverPathRef.current,
+          coverHttpUrl: coverHttpUrlRef.current,
+          bgPath: bgPathRef.current,
+          gameplayPath: gameplayPathRef.current,
+          watermarkPath: watermarkPathRef.current,
+        },
         savedAt: Date.now(),
       });
     }, 3000);
@@ -1272,6 +1418,9 @@ export default function App() {
 
     // Auto-load cover art from IGDB
     if (game.coverUrl) {
+      if (coverUrlRef.current) { URL.revokeObjectURL(coverUrlRef.current); coverUrlRef.current = null; }
+      coverPathRef.current = null;
+      coverHttpUrlRef.current = game.coverUrl;
       rendererRef.current?.setCoverArt(game.coverUrl);
       setCoverName('IGDB: ' + game.name);
     }

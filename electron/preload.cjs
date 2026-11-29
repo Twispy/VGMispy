@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
 
   // FFmpeg
-  convertToMp4: (webmPath, mp4Path) => ipcRenderer.invoke('ffmpeg:convert', webmPath, mp4Path),
+  convertToMp4: (webmPath, mp4Path, quality) => ipcRenderer.invoke('ffmpeg:convert', webmPath, mp4Path, quality),
   getTempDir: () => ipcRenderer.invoke('app:getTempDir'),
 
   // Projects
@@ -23,8 +23,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // API proxy (runs in main process to avoid CORS)
   searchGame: (query, clientId, clientSecret) => ipcRenderer.invoke('api:searchGame', query, clientId, clientSecret),
-  searchMusic: (query) => ipcRenderer.invoke('api:searchMusic', query),
-  getAlbumDetails: (albumLink) => ipcRenderer.invoke('api:getAlbumDetails', albumLink),
 
   // Thumbnail
   saveThumbnail: (arrayBuffer) => ipcRenderer.invoke('thumbnail:save', arrayBuffer),

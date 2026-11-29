@@ -2,8 +2,8 @@
 // Export Checklist — catches the classic "forgot to fill something
 // in" mistakes before an export locks them into the video: leftover
 // demo/placeholder text, missing cover art, a TTS hook with no voice
-// configured, an untouched default export range on a track that's
-// clearly longer than 30s.
+// configured (or system TTS which cannot be recorded), an untouched
+// default export range on a track that's clearly longer than 30s.
 // ═══════════════════════════════════════════════════════════════
 
 /**
@@ -30,9 +30,13 @@ export function getExportWarnings(config, { coverName, audioDuration, defaults }
     warnings.push("Aucune pochette chargée — le centre du vinyle sera vide.");
   }
 
-  if (config.showHookIntro && config.hookTTS && config.hookTTSProvider === 'elevenlabs'
-      && (!(config.elevenLabsKey || '').trim() || !config.hookTTSVoiceId)) {
-    warnings.push("TTS ElevenLabs activé mais clé API ou voix manquante — le hook n'aura pas de voix.");
+  if (config.showHookIntro && config.hookTTS) {
+    const provider = config.hookTTSProvider || 'system';
+    if (provider === 'system') {
+      warnings.push("TTS Système activé : la voix système fonctionne en prévisualisation mais ne peut pas être enregistrée dans la vidéo exportée (utilise ElevenLabs pour l'exporter).");
+    } else if (provider === 'elevenlabs' && (!(config.elevenLabsKey || '').trim() || !config.hookTTSVoiceId)) {
+      warnings.push("TTS ElevenLabs activé mais clé API ou voix manquante — le hook n'aura pas de voix.");
+    }
   }
 
   if (audioDuration > 30) {

@@ -12,9 +12,17 @@ export function createAudioAnalyzer() {
   let source = null;
   let gainNode = null;  // export fades
   let normNode = null;  // normalization gain
+  let currentNormGain = 1; // persisted across audio element reconnects
   let duckNode = null;  // TTS ducking (independent of fades)
   let connectedElement = null;
   let exportDest = null; // MediaStreamDestination for video export
+
+  // Pre-allocated typed arrays to avoid per-frame GC allocations at 60fps
+  let freqBytes = null;
+  let freqFloats = new Float32Array(64);
+  let timeBytes = null;
+  let timeFloats = new Float32Array(128).fill(0.5);
+  const bandsOut = { bass: 0, mid: 0, treble: 0 };
 
   function connect(audioElement) {
     if (!audioElement || connectedElement === audioElement) return;
@@ -29,6 +37,12 @@ export function createAudioAnalyzer() {
     analyzer.fftSize = 1024;
     analyzer.smoothingTimeConstant = 0.65;
 
+    const binCount = analyzer.frequencyBinCount;
+    freqBytes = new Uint8Array(binCount);
+    freqFloats = new Float32Array(binCount);
+    timeBytes = new Uint8Array(binCount);
+    timeFloats = new Float32Array(binCount);
+
     // Create the one and only MediaElementSource for this audio element
     source = audioContext.createMediaElementSource(audioElement);
 
@@ -38,7 +52,7 @@ export function createAudioAnalyzer() {
 
     // NormNode for audio normalization
     normNode = audioContext.createGain();
-    normNode.gain.value = 1;
+    normNode.gain.value = currentNormGain;
 
     // DuckNode for TTS ducking (separate from fades)
     duckNode = audioContext.createGain();
@@ -47,11 +61,13 @@ export function createAudioAnalyzer() {
     // Create a MediaStreamDestination for export (always ready)
     exportDest = audioContext.createMediaStreamDestination();
 
-    // Route: source → analyzer → gainNode (fades) → normNode (normalization) → duckNode (ducking) → destination + exportDest
-    source.connect(analyzer);
-    analyzer.connect(gainNode);
+    // Route: source → gainNode (fades) → normNode (normalization) → analyzer → duckNode (TTS ducking) → destination + exportDest
+    // Analyzer sits after fades & normalization so visuals reflect normalized loudness & fades,
+    // while staying lively when TTS ducks the background music.
+    source.connect(gainNode);
     gainNode.connect(normNode);
-    normNode.connect(duckNode);
+    normNode.connect(analyzer);
+    analyzer.connect(duckNode);
     duckNode.connect(audioContext.destination);
     duckNode.connect(exportDest);
 
@@ -78,6 +94,17 @@ export function createAudioAnalyzer() {
     }
   }
 
+  /**
+   * Restore gainNode back to 1.0 (e.g. after an export finishes or is cancelled,
+   * so normal preview playback is never stuck muted at 0 after a fade-out).
+   */
+  function resetFades() {
+    if (!gainNode || !audioContext) return;
+    const now = audioContext.currentTime;
+    gainNode.gain.cancelScheduledValues(now);
+    gainNode.gain.setValueAtTime(1, now);
+  }
+
   function resume() {
     if (audioContext?.state === 'suspended') {
       return audioContext.resume();
@@ -85,11 +112,6 @@ export function createAudioAnalyzer() {
     return Promise.resolve();
   }
 
-  /**
-   * Returns a MediaStream containing the audio tracks.
-   * Used by VideoExporter to mux audio into the recorded video.
-   * This uses the SAME AudioContext — no duplicate connection.
-   */
   function getExportStream() {
     if (!exportDest) return null;
     return exportDest.stream;
@@ -98,8 +120,6 @@ export function createAudioAnalyzer() {
   /**
    * Duck or restore music gain around TTS playback.
    * Uses a separate duckNode so export fades are unaffected.
-   * @param {number} targetValue - 0.15 to duck, 1.0 to restore
-   * @param {number} rampDuration - seconds for the ramp (default 0.3)
    */
   function duckGain(targetValue, rampDuration = 0.3) {
     if (!duckNode || !audioContext) return;
@@ -113,7 +133,6 @@ export function createAudioAnalyzer() {
    * Create a FRESH Audio element from a blob URL and connect it to the
    * export stream. Each call creates a new element so createMediaElementSource
    * is always valid (no single-connection limitation).
-   * Returns the Audio element; call .play() when you want it to start.
    */
   function connectFreshAudioForExport(blobUrl) {
     if (!audioContext || !exportDest) return null;
@@ -130,71 +149,86 @@ export function createAudioAnalyzer() {
     }
   }
 
-  function getBands() {
-    if (!analyzer) return { bass: 0, mid: 0, treble: 0 };
+  /**
+   * Single-pass per-frame sample of frequency bands, normalized spectrum, and waveform.
+   * Zero allocations per frame.
+   */
+  function sample() {
+    if (!analyzer || !freqBytes || !timeBytes) {
+      bandsOut.bass = 0;
+      bandsOut.mid = 0;
+      bandsOut.treble = 0;
+      return { bands: bandsOut, freqData: freqFloats, timeData: timeFloats };
+    }
 
-    const data = new Uint8Array(analyzer.frequencyBinCount);
-    analyzer.getByteFrequencyData(data);
+    analyzer.getByteFrequencyData(freqBytes);
+    analyzer.getByteTimeDomainData(timeBytes);
 
-    const len = data.length;
-    // Focus on lower spectrum for VGM
+    const len = freqBytes.length;
     const bassEnd = Math.floor(len * 0.12);
     const midEnd = Math.floor(len * 0.45);
 
     let bass = 0, mid = 0, treble = 0;
     for (let i = 0; i < len; i++) {
-      if (i < bassEnd) bass += data[i];
-      else if (i < midEnd) mid += data[i];
-      else treble += data[i];
+      const b = freqBytes[i];
+      freqFloats[i] = b / 255;
+      timeFloats[i] = timeBytes[i] / 255;
+      if (i < bassEnd) bass += b;
+      else if (i < midEnd) mid += b;
+      else treble += b;
     }
 
-    return {
-      bass: Math.min(1, bass / (bassEnd * 255)),
-      mid: Math.min(1, mid / ((midEnd - bassEnd) * 255)),
-      treble: Math.min(1, treble / ((len - midEnd) * 255)),
-    };
+    bandsOut.bass = Math.min(1, bass / (bassEnd * 255));
+    bandsOut.mid = Math.min(1, mid / ((midEnd - bassEnd) * 255));
+    bandsOut.treble = Math.min(1, treble / ((len - midEnd) * 255));
+
+    return { bands: bandsOut, freqData: freqFloats, timeData: timeFloats };
+  }
+
+  function getBands() {
+    return sample().bands;
   }
 
   function getAverage() {
-    if (!analyzer) return 0;
-    const data = new Uint8Array(analyzer.frequencyBinCount);
-    analyzer.getByteFrequencyData(data);
-    return data.reduce((a, b) => a + b, 0) / (data.length * 255);
+    if (!analyzer || !freqBytes) return 0;
+    analyzer.getByteFrequencyData(freqBytes);
+    let sum = 0;
+    for (let i = 0; i < freqBytes.length; i++) sum += freqBytes[i];
+    return sum / (freqBytes.length * 255);
   }
 
-  /**
-   * Returns raw frequency data normalized to 0-1 for each bin.
-   * Used by the circular equalizer.
-   */
   function getFrequencyData() {
-    if (!analyzer) return new Float32Array(64);
-    const data = new Uint8Array(analyzer.frequencyBinCount);
-    analyzer.getByteFrequencyData(data);
-    const normalized = new Float32Array(data.length);
-    for (let i = 0; i < data.length; i++) {
-      normalized[i] = data[i] / 255;
-    }
-    return normalized;
+    if (!analyzer || !freqBytes) return freqFloats;
+    analyzer.getByteFrequencyData(freqBytes);
+    for (let i = 0; i < freqBytes.length; i++) freqFloats[i] = freqBytes[i] / 255;
+    return freqFloats;
   }
 
-  /**
-   * Returns time-domain (waveform) data normalized to 0-1.
-   * Used by the oscilloscope ring visualizer.
-   */
   function getTimeDomainData() {
-    if (!analyzer) return new Float32Array(128).fill(0.5);
-    const data = new Uint8Array(analyzer.frequencyBinCount);
-    analyzer.getByteTimeDomainData(data);
-    const normalized = new Float32Array(data.length);
-    for (let i = 0; i < data.length; i++) {
-      normalized[i] = data[i] / 255;
-    }
-    return normalized;
+    if (!analyzer || !timeBytes) return timeFloats;
+    analyzer.getByteTimeDomainData(timeBytes);
+    for (let i = 0; i < timeBytes.length; i++) timeFloats[i] = timeBytes[i] / 255;
+    return timeFloats;
   }
 
   function setNormGain(value) {
+    currentNormGain = value;
     if (normNode) normNode.gain.value = value;
   }
 
-  return { connect, resume, getBands, getAverage, getFrequencyData, getTimeDomainData, getExportStream, scheduleFades, connectFreshAudioForExport, duckGain, setNormGain };
+  return {
+    connect,
+    resume,
+    sample,
+    getBands,
+    getAverage,
+    getFrequencyData,
+    getTimeDomainData,
+    getExportStream,
+    scheduleFades,
+    resetFades,
+    connectFreshAudioForExport,
+    duckGain,
+    setNormGain,
+  };
 }

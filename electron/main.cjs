@@ -1,6 +1,9 @@
-const { app, BrowserWindow, ipcMain, dialog, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const fsp = fs.promises;
+const https = require('https');
+const { execFile } = require('child_process');
 
 // Fix Windows GPU cache lock errors
 app.commandLine.appendSwitch('disk-cache-dir', path.join(app.getPath('temp'), 'vgm-vinyl-cache'));
@@ -20,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator',
+    title: 'VGM Vinyl Creator v1.1.0',
     autoHideMenuBar: true,
   });
 
@@ -73,7 +76,7 @@ app.on('activate', () => {
 
 ipcMain.handle('autosave:write', async (event, data) => {
   try {
-    fs.writeFileSync(AUTOSAVE_FILE, JSON.stringify(data));
+    await fsp.writeFile(AUTOSAVE_FILE, JSON.stringify(data), 'utf-8');
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -83,15 +86,15 @@ ipcMain.handle('autosave:write', async (event, data) => {
 ipcMain.handle('autosave:checkRecovery', async () => {
   if (!crashedLastSession) return { hasRecovery: false };
   try {
-    const data = JSON.parse(fs.readFileSync(AUTOSAVE_FILE, 'utf-8'));
-    return { hasRecovery: true, data };
+    const raw = await fsp.readFile(AUTOSAVE_FILE, 'utf-8');
+    return { hasRecovery: true, data: JSON.parse(raw) };
   } catch (e) {
     return { hasRecovery: false };
   }
 });
 
 ipcMain.handle('autosave:clear', async () => {
-  try { fs.unlinkSync(AUTOSAVE_FILE); } catch (e) {}
+  try { await fsp.unlink(AUTOSAVE_FILE); } catch (e) {}
   return { success: true };
 });
 
@@ -117,11 +120,11 @@ ipcMain.handle('dialog:save', async (event, defaultName) => {
   return result.filePath || null;
 });
 
-// ─── IPC: Write blob to file ───
+// ─── IPC: Write blob to file (async to avoid blocking main process) ───
 ipcMain.handle('file:writeBlob', async (event, filePath, arrayBuffer) => {
   try {
     const buffer = Buffer.from(arrayBuffer);
-    fs.writeFileSync(filePath, buffer);
+    await fsp.writeFile(filePath, buffer);
     return { success: true, path: filePath };
   } catch (err) {
     return { success: false, error: err.message };
@@ -140,10 +143,10 @@ ipcMain.handle('dialog:openFile', async (event, filters) => {
   return result.filePaths[0] || null;
 });
 
-// ─── IPC: Read file as buffer ───
+// ─── IPC: Read file as buffer (async) ───
 ipcMain.handle('file:read', async (event, filePath) => {
   try {
-    const buffer = fs.readFileSync(filePath);
+    const buffer = await fsp.readFile(filePath);
     return { success: true, data: buffer, name: path.basename(filePath) };
   } catch (err) {
     return { success: false, error: err.message };
@@ -164,51 +167,65 @@ ipcMain.handle('dialog:saveExport', async (event, defaultName, format) => {
   return result.filePath || null;
 });
 
+// ─── FFmpeg quality presets ───
+const FFMPEG_QUALITY = {
+  high:   { crf: '17', preset: 'medium',   audioBitrate: '256k' },
+  medium: { crf: '20', preset: 'fast',     audioBitrate: '192k' },
+  draft:  { crf: '24', preset: 'veryfast', audioBitrate: '128k' },
+};
+
 // ─── IPC: Convert WebM to MP4 via FFmpeg ───
-ipcMain.handle('ffmpeg:convert', async (event, webmPath, mp4Path) => {
+ipcMain.handle('ffmpeg:convert', async (event, webmPath, mp4Path, quality = 'high') => {
   try {
-    // In packaged app, FFmpeg is in extraResources. In dev, use ffmpeg-static.
     let ffmpegPath;
     if (app.isPackaged) {
       ffmpegPath = path.join(process.resourcesPath, 'ffmpeg.exe');
     } else {
       ffmpegPath = require('ffmpeg-static');
     }
-    const { execFile } = require('child_process');
 
-    console.log('FFmpeg path:', ffmpegPath);
+    const q = FFMPEG_QUALITY[quality] || FFMPEG_QUALITY.high;
+    console.log(`FFmpeg convert (${quality}: crf=${q.crf}, preset=${q.preset}):`, ffmpegPath);
 
-    return new Promise((resolve) => {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const done = async (payload) => {
+        if (settled) return;
+        settled = true;
+        // Always clean up temp WebM whether FFmpeg succeeded or failed
+        try { await fsp.unlink(webmPath); } catch (e) {}
+        resolve(payload);
+      };
+
       const args = [
-        '-y',                    // overwrite
-        '-i', webmPath,          // input
-        '-c:v', 'libx264',      // H.264 video codec
-        '-preset', 'medium',    // good balance speed/quality
-        '-crf', '17',           // quality (17 = very good)
-        '-pix_fmt', 'yuv420p',  // compatibility with all players
-        '-r', '60',             // force constant 60fps output
-        '-vsync', 'cfr',        // constant frame rate (no VFR saccades)
-        '-c:a', 'aac',          // AAC audio codec
-        '-b:a', '256k',         // audio bitrate
-        '-movflags', '+faststart', // web-optimized MP4
-        mp4Path,                // output
+        '-y',                        // overwrite
+        '-i', webmPath,              // input
+        '-c:v', 'libx264',           // H.264 video codec
+        '-preset', q.preset,         // speed/quality tradeoff from preset
+        '-crf', q.crf,               // constant rate factor from preset
+        '-pix_fmt', 'yuv420p',       // compatibility with all players
+        '-r', '60',                  // force constant 60fps output
+        '-fps_mode', 'cfr',          // constant frame rate (FFmpeg 6+)
+        '-c:a', 'aac',               // AAC audio codec
+        '-b:a', q.audioBitrate,      // audio bitrate
+        '-movflags', '+faststart',   // web-optimized MP4
+        mp4Path,                     // output
       ];
 
       const proc = execFile(ffmpegPath, args, { timeout: 300000 }, (err) => {
         if (err) {
-          resolve({ success: false, error: err.message });
+          done({ success: false, error: err.message });
         } else {
-          // Clean up temp WebM
-          try { fs.unlinkSync(webmPath); } catch (e) {}
-          resolve({ success: true, path: mp4Path });
+          done({ success: true, path: mp4Path });
         }
       });
 
       proc.on('error', (err) => {
-        resolve({ success: false, error: err.message });
+        done({ success: false, error: err.message });
       });
     });
   } catch (err) {
+    try { await fsp.unlink(webmPath); } catch (e) {}
     return { success: false, error: err.message };
   }
 });
@@ -227,7 +244,7 @@ ipcMain.handle('thumbnail:save', async (event, arrayBuffer) => {
   });
   if (result.canceled || !result.filePath) return { success: false };
   try {
-    fs.writeFileSync(result.filePath, Buffer.from(arrayBuffer));
+    await fsp.writeFile(result.filePath, Buffer.from(arrayBuffer));
     return { success: true, path: result.filePath };
   } catch (e) {
     return { success: false, error: e.message };
@@ -243,7 +260,7 @@ ipcMain.handle('metadata:save', async (event, content, defaultName) => {
   });
   if (result.canceled || !result.filePath) return { success: false };
   try {
-    fs.writeFileSync(result.filePath, content, 'utf-8');
+    await fsp.writeFile(result.filePath, content, 'utf-8');
     return { success: true, path: result.filePath };
   } catch (e) {
     return { success: false, error: e.message };
@@ -259,9 +276,8 @@ ipcMain.handle('project:save', async (event, projectData) => {
   });
   if (!result.filePath) return { success: false, error: 'Cancelled' };
   try {
-    fs.writeFileSync(result.filePath, JSON.stringify(projectData, null, 2));
-    // Save to recent projects
-    saveRecentProject(result.filePath, projectData.config?.trackTitle || 'Untitled');
+    await fsp.writeFile(result.filePath, JSON.stringify(projectData, null, 2), 'utf-8');
+    await saveRecentProject(result.filePath, projectData.config?.trackTitle || 'Untitled');
     return { success: true, path: result.filePath };
   } catch (err) {
     return { success: false, error: err.message };
@@ -277,8 +293,10 @@ ipcMain.handle('project:load', async () => {
   });
   if (!result.filePaths[0]) return { success: false, error: 'Cancelled' };
   try {
-    const data = fs.readFileSync(result.filePaths[0], 'utf-8');
-    return { success: true, data: JSON.parse(data), path: result.filePaths[0] };
+    const raw = await fsp.readFile(result.filePaths[0], 'utf-8');
+    const data = JSON.parse(raw);
+    await saveRecentProject(result.filePaths[0], data.config?.trackTitle || 'Untitled');
+    return { success: true, data, path: result.filePaths[0] };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -287,23 +305,21 @@ ipcMain.handle('project:load', async () => {
 // ─── Recent projects management ───
 const RECENT_FILE = path.join(app.getPath('userData'), 'recent-projects.json');
 
-function saveRecentProject(filePath, title) {
-  let recent = loadRecentProjects();
-  // Remove duplicate
-  recent = recent.filter(r => r.path !== filePath);
-  // Add to front
-  recent.unshift({ path: filePath, title, date: new Date().toISOString() });
-  // Keep max 10
-  recent = recent.slice(0, 10);
-  try { fs.writeFileSync(RECENT_FILE, JSON.stringify(recent)); } catch (e) {}
-}
-
-function loadRecentProjects() {
+async function loadRecentProjects() {
   try {
-    return JSON.parse(fs.readFileSync(RECENT_FILE, 'utf-8'));
+    const raw = await fsp.readFile(RECENT_FILE, 'utf-8');
+    return JSON.parse(raw);
   } catch (e) {
     return [];
   }
+}
+
+async function saveRecentProject(filePath, title) {
+  let recent = await loadRecentProjects();
+  recent = recent.filter(r => r.path !== filePath);
+  recent.unshift({ path: filePath, title, date: new Date().toISOString() });
+  recent = recent.slice(0, 10);
+  try { await fsp.writeFile(RECENT_FILE, JSON.stringify(recent), 'utf-8'); } catch (e) {}
 }
 
 ipcMain.handle('project:getRecent', async () => {
@@ -312,8 +328,8 @@ ipcMain.handle('project:getRecent', async () => {
 
 ipcMain.handle('project:loadFromPath', async (event, filePath) => {
   try {
-    const data = fs.readFileSync(filePath, 'utf-8');
-    return { success: true, data: JSON.parse(data), path: filePath };
+    const raw = await fsp.readFile(filePath, 'utf-8');
+    return { success: true, data: JSON.parse(raw), path: filePath };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -323,54 +339,36 @@ ipcMain.handle('project:loadFromPath', async (event, filePath) => {
 // API PROXY — runs in main process to avoid CORS
 // ═══════════════════════════════════════════
 
-// ─── Shared HTTPS GET helper (IPv4, redirect follow) ───
-function httpsGet(url, redirects = 0) {
-  const https = require('https');
-  const dns   = require('dns');
-  return new Promise((resolve) => {
-    if (redirects > 5) return resolve({ success: false, error: 'Too many redirects' });
-    const req = https.get(url, {
-      headers: { 'User-Agent': 'VGMVinylCreator/1.0.0 (vgm-vinyl-creator)', 'Accept': 'application/json' },
-      lookup: (hostname, opts, cb) => dns.lookup(hostname, { family: 4 }, cb),
-    }, (res) => {
-      if ((res.statusCode === 301 || res.statusCode === 302) && res.headers.location) {
-        return httpsGet(res.headers.location, redirects + 1).then(resolve);
-      }
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        if (res.statusCode >= 400) {
-          return resolve({ success: false, error: `Erreur serveur (${res.statusCode}) — vgmdb.info indisponible, réessaie dans quelques instants.` });
-        }
-        try { resolve({ success: true, data: JSON.parse(data) }); }
-        catch (e) { resolve({ success: false, error: `Parse error (${res.statusCode}): ${e.message}` }); }
-      });
-    });
-    req.on('error', (e) => resolve({ success: false, error: e.message }));
-  });
-}
-
 let igdbToken = null;
 let igdbTokenExpiry = 0;
+let igdbTokenCredKey = '';
 
 // ─── IGDB: Get OAuth token ───
 async function getIgdbToken(clientId, clientSecret) {
   const now = Date.now();
-  if (igdbToken && now < igdbTokenExpiry) return igdbToken;
+  const credKey = `${clientId}:${clientSecret}`;
+  if (igdbToken && igdbTokenCredKey === credKey && now < igdbTokenExpiry) {
+    return igdbToken;
+  }
 
-  const https = require('https');
   return new Promise((resolve, reject) => {
-    const url = `https://id.twitch.tv/oauth2/token?client_id=${clientId}&client_secret=${clientSecret}&grant_type=client_credentials`;
+    const url = `https://id.twitch.tv/oauth2/token?client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}&grant_type=client_credentials`;
     const req = https.request(url, { method: 'POST' }, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
         try {
           const json = JSON.parse(data);
+          if (res.statusCode >= 400 || !json.access_token) {
+            return reject(new Error(json.message || `Twitch OAuth refusé (HTTP ${res.statusCode}) — vérifie Client ID / Secret.`));
+          }
           igdbToken = json.access_token;
-          igdbTokenExpiry = now + (json.expires_in || 3600) * 1000;
+          igdbTokenCredKey = credKey;
+          igdbTokenExpiry = now + Math.max(60, (json.expires_in || 3600) - 60) * 1000;
           resolve(igdbToken);
-        } catch (e) { reject(e); }
+        } catch (e) {
+          reject(new Error(`Réponse Twitch invalide (HTTP ${res.statusCode})`));
+        }
       });
     });
     req.on('error', reject);
@@ -381,16 +379,20 @@ async function getIgdbToken(clientId, clientSecret) {
 // ─── IGDB: Search games ───
 ipcMain.handle('api:searchGame', async (event, query, clientId, clientSecret) => {
   try {
-    const token = await getIgdbToken(clientId, clientSecret);
-    const https = require('https');
+    const cid = (clientId || '').trim();
+    const secret = (clientSecret || '').trim();
+    const safeQuery = String(query || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').trim();
+    if (!safeQuery) return { success: true, data: [] };
 
-    return new Promise((resolve) => {
-      const body = `search "${query}"; fields name,first_release_date,involved_companies.company.name,involved_companies.developer,cover.image_id,platforms.abbreviation,genres.name; limit 20;`;
+    const token = await getIgdbToken(cid, secret);
+
+    return await new Promise((resolve) => {
+      const body = `search "${safeQuery}"; fields name,first_release_date,involved_companies.company.name,involved_companies.developer,cover.image_id,platforms.abbreviation,genres.name; limit 20;`;
 
       const req = https.request('https://api.igdb.com/v4/games', {
         method: 'POST',
         headers: {
-          'Client-ID': clientId,
+          'Client-ID': cid,
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'text/plain',
           'Content-Length': Buffer.byteLength(body),
@@ -399,6 +401,13 @@ ipcMain.handle('api:searchGame', async (event, query, clientId, clientSecret) =>
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
+          if (res.statusCode === 401) {
+            igdbToken = null;
+            return resolve({ success: false, error: 'Token IGDB expiré ou invalide — réessaie.' });
+          }
+          if (res.statusCode >= 400) {
+            return resolve({ success: false, error: `Erreur IGDB (HTTP ${res.statusCode})` });
+          }
           try {
             resolve({ success: true, data: JSON.parse(data) });
           } catch (e) {
@@ -411,8 +420,8 @@ ipcMain.handle('api:searchGame', async (event, query, clientId, clientSecret) =>
       req.end();
     });
   } catch (e) {
-    igdbToken = null; // reset token on error
+    igdbToken = null;
+    igdbTokenCredKey = '';
     return { success: false, error: e.message };
   }
 });
-

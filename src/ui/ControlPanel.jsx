@@ -68,18 +68,27 @@ const subHeader = (accentColor) => ({
 
 const STYLE_PRESETS = [
   // ── Pastels ──
-  { name: 'Lavande',  accent: '#c4b5fd', card: '#4c1d95', border: '#c4b5fd', fontColor: '#fff', colorFilter: 'pastel',  colorFilterIntensity: 0.10, vignetteIntensity: 0.30 },
-  { name: 'Pêche',    accent: '#fda4af', card: '#881337', border: '#fda4af', fontColor: '#fff', colorFilter: 'warm',    colorFilterIntensity: 0.08, vignetteIntensity: 0.30 },
-  { name: 'Menthe',   accent: '#86efac', card: '#14532d', border: '#86efac', fontColor: '#fff', colorFilter: 'pastel',  colorFilterIntensity: 0.08, vignetteIntensity: 0.25 },
-  { name: 'Ciel',     accent: '#bae6fd', card: '#0c4a6e', border: '#bae6fd', fontColor: '#fff', colorFilter: 'cold',    colorFilterIntensity: 0.08, vignetteIntensity: 0.25 },
-  { name: 'Lilas',    accent: '#e9d5ff', card: '#581c87', border: '#d8b4fe', fontColor: '#fff', colorFilter: 'pastel',  colorFilterIntensity: 0.12, vignetteIntensity: 0.35 },
-  { name: 'Saumon',   accent: '#fca5a5', card: '#7f1d1d', border: '#fca5a5', fontColor: '#fff', colorFilter: 'warm',    colorFilterIntensity: 0.10, vignetteIntensity: 0.30 },
+  { name: 'Lavande',  accent: '#c4b5fd', card: '#4c1d95', border: '#c4b5fd', fontColor: '#ffffff', colorFilter: 'pastel',  colorFilterIntensity: 0.10, vignetteIntensity: 0.30 },
+  { name: 'Pêche',    accent: '#fda4af', card: '#881337', border: '#fda4af', fontColor: '#ffffff', colorFilter: 'warm',    colorFilterIntensity: 0.08, vignetteIntensity: 0.30 },
+  { name: 'Menthe',   accent: '#86efac', card: '#14532d', border: '#86efac', fontColor: '#ffffff', colorFilter: 'pastel',  colorFilterIntensity: 0.08, vignetteIntensity: 0.25 },
+  { name: 'Ciel',     accent: '#bae6fd', card: '#0c4a6e', border: '#bae6fd', fontColor: '#ffffff', colorFilter: 'cold',    colorFilterIntensity: 0.08, vignetteIntensity: 0.25 },
+  { name: 'Lilas',    accent: '#e9d5ff', card: '#581c87', border: '#d8b4fe', fontColor: '#ffffff', colorFilter: 'pastel',  colorFilterIntensity: 0.12, vignetteIntensity: 0.35 },
+  { name: 'Saumon',   accent: '#fca5a5', card: '#7f1d1d', border: '#fca5a5', fontColor: '#ffffff', colorFilter: 'warm',    colorFilterIntensity: 0.10, vignetteIntensity: 0.30 },
   // ── Ambiances ──
   { name: 'Rétro',    accent: '#fbbf24', card: '#451a03', border: '#d97706', fontColor: '#fef3c7', colorFilter: 'vintage', colorFilterIntensity: 0.25, vignetteIntensity: 0.55 },
-  { name: 'Néon',     accent: '#f0abfc', card: '#4a044e', border: '#e879f9', fontColor: '#fff', colorFilter: 'neon',    colorFilterIntensity: 0.12, vignetteIntensity: 0.50 },
-  { name: 'Minuit',   accent: '#818cf8', card: '#1e1b4b', border: '#818cf8', fontColor: '#e0e7ff', colorFilter: 'cold',  colorFilterIntensity: 0.15, vignetteIntensity: 0.55 },
-  { name: 'Forêt',    accent: '#4ade80', card: '#14532d', border: '#4ade80', fontColor: '#f0fdf4', colorFilter: 'cold',  colorFilterIntensity: 0.06, vignetteIntensity: 0.40 },
+  { name: 'Néon',     accent: '#f0abfc', card: '#4a044e', border: '#e879f9', fontColor: '#ffffff', colorFilter: 'neon',    colorFilterIntensity: 0.12, vignetteIntensity: 0.50 },
+  { name: 'Minuit',   accent: '#818cf8', card: '#1e1b4b', border: '#818cf8', fontColor: '#e0e7ff', colorFilter: 'cold',    colorFilterIntensity: 0.15, vignetteIntensity: 0.55 },
+  { name: 'Forêt',    accent: '#4ade80', card: '#14532d', border: '#4ade80', fontColor: '#f0fdf4', colorFilter: 'cold',    colorFilterIntensity: 0.06, vignetteIntensity: 0.40 },
 ];
+
+// <input type="color"> requires strict #rrggbb format
+function toHex6(hex, fallback = '#a78bfa') {
+  if (typeof hex !== 'string') return fallback;
+  const h = hex.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(h)) return h;
+  if (/^#[0-9a-fA-F]{3}$/.test(h)) return `#${h[1]}${h[1]}${h[2]}${h[2]}${h[3]}${h[3]}`;
+  return fallback;
+}
 
 // ══════════════════════════════════════════
 // WAVEFORM SCRUBBER
@@ -387,7 +396,7 @@ export default function ControlPanel({
           <div>
             <div style={{ fontSize: 18, fontWeight: 800, letterSpacing: '-0.03em' }}>🎵 VGM Vinyl Creator</div>
             <div style={{ fontSize: 10, color: 'rgba(241,240,245,0.25)', marginTop: 2, fontFamily: "'Space Mono',monospace" }}>
-              Build 9 • 1080×1920
+              v1.1.0 • Build 10 • 1080×1920
             </div>
           </div>
           <button
@@ -1121,10 +1130,9 @@ export default function ControlPanel({
             <div key={key}>
               <div style={label}>{lbl}</div>
               <input type="color"
-                defaultValue={config[key] || def}
+                value={toHex6(config[key], def)}
                 style={colorInput}
-                onInput={e => onConfigChange(prev => ({ ...prev, [key]: e.target.value }))}
-                onChange={e => set(key, e.target.value)}
+                onChange={e => onConfigChange(prev => ({ ...prev, [key]: e.target.value }))}
               />
             </div>
           ))}
@@ -1682,7 +1690,7 @@ export default function ControlPanel({
 
       {/* ── Footer ── */}
       <div style={{ padding: '8px 18px', fontSize: 9, color: 'rgba(241,240,245,0.12)', textAlign: 'center', fontFamily: "'Space Mono',monospace", marginTop: 'auto' }}>
-        1080×1920 • 30fps • {config.exportFormat === 'mp4' ? 'H.264/AAC' : 'VP8/Opus'}
+        1080×1920 • 60fps • {config.exportFormat === 'mp4' ? 'H.264/AAC' : 'VP9/Opus'}
       </div>
     </div>
   );

@@ -4,7 +4,7 @@
 //
 // Supports:
 // - Format choice: WebM or MP4
-// - Bitrate/quality settings
+// - Bitrate/quality settings (propagated to FFmpeg as well)
 // - Time range export (startTime → endTime of the audio)
 // ═══════════════════════════════════════════════════════════════
 
@@ -28,6 +28,14 @@ export function createExporter() {
   let onStopCleanup = null;
   let cancelled = false;
   let pendingOutputPath = null; // set when the caller already knows the destination (batch export) — skips the save dialog
+
+  function runCleanupOnce() {
+    if (onStopCleanup) {
+      const fn = onStopCleanup;
+      onStopCleanup = null;
+      fn();
+    }
+  }
 
   /**
    * @param {MediaStream} videoStream - From renderer.getStream()
@@ -76,7 +84,7 @@ export function createExporter() {
 
     const bitrate = QUALITY_PRESETS[quality]?.bitrate || QUALITY_PRESETS.high.bitrate;
 
-    console.log(`📹 Recording: ${mimeType} @ ${(bitrate/1e6).toFixed(0)} Mbps, ${duration}s, format=${format}`);
+    console.log(`📹 Recording: ${mimeType} @ ${(bitrate/1e6).toFixed(0)} Mbps, ${duration}s, format=${format}, quality=${quality}`);
 
     mediaRecorder = new MediaRecorder(combinedStream, {
       mimeType,
@@ -90,21 +98,22 @@ export function createExporter() {
     mediaRecorder.onstop = async () => {
       if (cancelled) return;
       const blob = new Blob(chunks, { type: 'video/webm' });
+      chunks = []; // free chunk references early
       console.log('📦 WebM blob:', (blob.size / 1024 / 1024).toFixed(1), 'MB');
 
-      if (onStopCleanup) onStopCleanup();
+      runCleanupOnce();
 
       if (format === 'mp4' && window.electronAPI?.isElectron) {
-        await saveAsMp4(blob);
+        await saveAsMp4(blob, quality);
       } else if (window.electronAPI?.isElectron) {
         await saveAsWebm(blob);
       } else {
         // Browser fallback
-        downloadBlob(blob, format === 'mp4' ? 'vgm-vinyl-export.webm' : 'vgm-vinyl-export.webm');
+        downloadBlob(blob, 'vgm-vinyl-export.webm');
       }
     };
 
-    mediaRecorder.start(33);
+    mediaRecorder.start(100);
 
     // ── Progress ──
     const startTime = Date.now();
@@ -113,7 +122,7 @@ export function createExporter() {
       const elapsed = Date.now() - startTime;
       progressCallback(Math.min(elapsed / totalMs, 0.99));
       if (elapsed >= totalMs) stopExport();
-    }, 250);
+    }, 100);
   }
 
   // ── Save as WebM (Electron) ──
@@ -133,7 +142,7 @@ export function createExporter() {
   }
 
   // ── Save as MP4 (Electron + FFmpeg) ──
-  async function saveAsMp4(blob) {
+  async function saveAsMp4(blob, quality) {
     phaseCallback('converting');
 
     // 1. Ask user where to save the MP4 (unless a batch run already knows the path)
@@ -153,11 +162,11 @@ export function createExporter() {
       return;
     }
 
-    // 3. Convert via FFmpeg
+    // 3. Convert via FFmpeg (propagating quality preset)
     console.log('🔄 Converting WebM → MP4...');
     phaseCallback('converting');
-    const convertResult = await window.electronAPI.convertToMp4(tempWebm, mp4Path);
-    
+    const convertResult = await window.electronAPI.convertToMp4(tempWebm, mp4Path, quality);
+
     if (convertResult.success) {
       console.log('✅ MP4 saved:', convertResult.path);
       completeCallback({ success: true, path: convertResult.path });
@@ -192,7 +201,7 @@ export function createExporter() {
     cancelled = true;
     stopExport();
     chunks = [];
-    if (onStopCleanup) { onStopCleanup(); onStopCleanup = null; }
+    runCleanupOnce();
     phaseCallback('');
     completeCallback({ success: false, error: 'Cancelled' });
   }
