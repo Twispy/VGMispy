@@ -9,11 +9,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // File operations
   writeBlob: (filePath, arrayBuffer) => ipcRenderer.invoke('file:writeBlob', filePath, arrayBuffer),
+  writeTemp: (filename, arrayBuffer) => ipcRenderer.invoke('file:writeTemp', filename, arrayBuffer),
   readFile: (filePath) => ipcRenderer.invoke('file:read', filePath),
 
-  // FFmpeg
-  convertToMp4: (webmPath, mp4Path, quality) => ipcRenderer.invoke('ffmpeg:convert', webmPath, mp4Path, quality),
+  // FFmpeg & Hardware GPU / Offline Export
+  detectEncoders: () => ipcRenderer.invoke('ffmpeg:detectEncoders'),
+  convertToMp4: (webmPath, mp4Path, quality, encoder) => ipcRenderer.invoke('ffmpeg:convert', webmPath, mp4Path, quality, encoder),
   getTempDir: () => ipcRenderer.invoke('app:getTempDir'),
+  offlineExportStart: (options) => ipcRenderer.invoke('offlineExport:start', options),
+  offlineExportWriteFrame: (arrayBuffer) => ipcRenderer.invoke('offlineExport:writeFrame', arrayBuffer),
+  offlineExportFinish: () => ipcRenderer.invoke('offlineExport:finish'),
+  offlineExportCancel: () => ipcRenderer.invoke('offlineExport:cancel'),
 
   // Projects
   saveProject: (data) => ipcRenderer.invoke('project:save', data),

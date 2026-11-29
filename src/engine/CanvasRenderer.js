@@ -2166,23 +2166,7 @@ export function createRenderer(canvas) {
 
   function setOnFrame(fn) { onFrameCallback = fn; }
 
-  function render() {
-    // Always reschedule first so a draw error never kills the loop
-    if (!exportInterval) {
-      animFrame = requestAnimationFrame(render);
-    }
-
-    const now = performance.now();
-    dt = Math.min((now - lastTimestamp) / 1000, 0.05);
-    lastTimestamp = now;
-    time += dt;
-
-    // Run audio sampling / beat detection / progress sync inside the active loop
-    // so exports stay 60fps audio-reactive even when the window is minimized.
-    if (onFrameCallback) {
-      try { onFrameCallback(dt); } catch (e) { console.error('[Renderer] onFrame error:', e); }
-    }
-
+  function drawFrame() {
     // Intro progress (vinyl zoom-in)
     if (startTime === null) startTime = time;
 
@@ -2196,8 +2180,8 @@ export function createRenderer(canvas) {
 
     // Fire glitch + flash at the moment the vinyl intro begins
     if (config.vinylIntro && !introGlitchFired && time >= vinylIntroStart) {
-      const introDur = config.vinylIntroDuration || INTRO_DURATION;
-      beatSyncQueue.push({ type: 'glitch', startTime: time, duration: introDur });
+      const dur = config.vinylIntroDuration || INTRO_DURATION;
+      beatSyncQueue.push({ type: 'glitch', startTime: time, duration: dur });
       beatSyncQueue.push({ type: 'flash',  startTime: time, duration: 0.3 });
       introGlitchFired = true;
     }
@@ -2238,10 +2222,82 @@ export function createRenderer(canvas) {
     } catch (e) {
       console.error('[Renderer] Draw error:', e);
     }
+  }
+
+  let offlineMode = false;
+
+  function render() {
+    if (offlineMode) return;
+    // Always reschedule first so a draw error never kills the loop
+    if (!exportInterval) {
+      animFrame = requestAnimationFrame(render);
+    }
+
+    const now = performance.now();
+    dt = Math.min((now - lastTimestamp) / 1000, 0.05);
+    lastTimestamp = now;
+    time += dt;
+
+    // Run audio sampling / beat detection / progress sync inside the active loop
+    // so exports stay 60fps audio-reactive even when the window is minimized.
+    if (onFrameCallback) {
+      try { onFrameCallback(dt); } catch (e) { console.error('[Renderer] onFrame error:', e); }
+    }
+
+    drawFrame();
 
     // ── Signal new frame to captureStream (mode 0 = manual) ──
     if (captureStreamTrack) {
       try { captureStreamTrack.requestFrame(); } catch (e) {}
+    }
+  }
+
+  /**
+   * Enter deterministic offline rendering mode (stops rAF preview, resets timeline/effects).
+   */
+  function beginOfflineExport() {
+    offlineMode = true;
+    if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null; }
+    if (exportInterval) { clearInterval(exportInterval); exportInterval = null; }
+    captureStreamTrack = null;
+
+    // Reset animation state for a clean, deterministic start at t=0
+    time = 0;
+    dt = 0;
+    rotation = 0;
+    startTime = null;
+    introProgress = 0;
+    cardProgress = 0;
+    hookStartTime = null;
+    hookTransitionTime = null;
+    introGlitchFired = false;
+    beatFlash = 0;
+    beatSyncQueue = [];
+    burstParticles = [];
+    peakDots.forEach(p => { p.height = 0; p.vel = 0; });
+    fadeMode = 'none';
+    fadeAlpha = 0;
+  }
+
+  /**
+   * Advance the simulation by an exact fixed timestep and draw one frame synchronously.
+   */
+  function renderOfflineFrame(fixedDt) {
+    dt = fixedDt;
+    time += fixedDt;
+    drawFrame();
+  }
+
+  /**
+   * Exit offline rendering mode and resume normal rAF preview loop.
+   */
+  function endOfflineExport() {
+    offlineMode = false;
+    fadeMode = 'none';
+    fadeAlpha = 0;
+    lastTimestamp = performance.now();
+    if (!animFrame && !exportInterval) {
+      animFrame = requestAnimationFrame(render);
     }
   }
 
@@ -2343,6 +2399,9 @@ export function createRenderer(canvas) {
     resetHookIntro,
     getStream,
     stopStream,
+    beginOfflineExport,
+    renderOfflineFrame,
+    endOfflineExport,
     canvas,
     W,
     H,

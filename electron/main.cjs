@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 const https = require('https');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 
 // Fix Windows GPU cache lock errors
 app.commandLine.appendSwitch('disk-cache-dir', path.join(app.getPath('temp'), 'vgm-vinyl-cache'));
@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.1.0',
+    title: 'VGM Vinyl Creator v1.2.0 [Offline + GPU]',
     autoHideMenuBar: true,
   });
 
@@ -64,6 +64,9 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   try { fs.unlinkSync(SESSION_LOCK_FILE); } catch (e) {}
+  if (offlineSession?.proc && !offlineSession.proc.killed) {
+    try { offlineSession.proc.kill('SIGKILL'); } catch (e) {}
+  }
 });
 
 app.on('window-all-closed', () => {
@@ -131,6 +134,18 @@ ipcMain.handle('file:writeBlob', async (event, filePath, arrayBuffer) => {
   }
 });
 
+// ─── IPC: Write temp file in OS temp dir (for TTS / audio without local path) ───
+ipcMain.handle('file:writeTemp', async (event, filename, arrayBuffer) => {
+  try {
+    const safeName = String(filename || 'temp.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const tempPath = path.join(app.getPath('temp'), `vgm-vinyl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}`);
+    await fsp.writeFile(tempPath, Buffer.from(arrayBuffer));
+    return { success: true, path: tempPath };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
 // ─── IPC: Open file dialog for media ───
 ipcMain.handle('dialog:openFile', async (event, filters) => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -167,67 +182,382 @@ ipcMain.handle('dialog:saveExport', async (event, defaultName, format) => {
   return result.filePath || null;
 });
 
-// ─── FFmpeg quality presets ───
-const FFMPEG_QUALITY = {
-  high:   { crf: '17', preset: 'medium',   audioBitrate: '256k' },
-  medium: { crf: '20', preset: 'fast',     audioBitrate: '192k' },
-  draft:  { crf: '24', preset: 'veryfast', audioBitrate: '128k' },
+// ═══════════════════════════════════════════
+// FFMPEG: GPU DETECTION, CLASSIC CONVERT & OFFLINE PIPE EXPORT
+// ═══════════════════════════════════════════
+
+function getFfmpegPath() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'ffmpeg.exe');
+  }
+  return require('ffmpeg-static');
+}
+
+const ENCODER_LABELS = {
+  h264_nvenc: 'NVIDIA NVENC (GPU)',
+  h264_amf:   'AMD AMF (GPU)',
+  h264_qsv:   'Intel QuickSync (GPU)',
+  libx264:    'CPU (libx264)',
 };
 
-// ─── IPC: Convert WebM to MP4 via FFmpeg ───
-ipcMain.handle('ffmpeg:convert', async (event, webmPath, mp4Path, quality = 'high') => {
-  try {
-    let ffmpegPath;
-    if (app.isPackaged) {
-      ffmpegPath = path.join(process.resourcesPath, 'ffmpeg.exe');
-    } else {
-      ffmpegPath = require('ffmpeg-static');
-    }
+let detectedEncodersCache = null;
 
-    const q = FFMPEG_QUALITY[quality] || FFMPEG_QUALITY.high;
-    console.log(`FFmpeg convert (${quality}: crf=${q.crf}, preset=${q.preset}):`, ffmpegPath);
+function probeEncoder(ffmpegPath, codec) {
+  return new Promise((resolve) => {
+    const args = [
+      '-y', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.05',
+      '-c:v', codec, '-f', 'null', '-',
+    ];
+    const proc = execFile(ffmpegPath, args, { timeout: 6000 }, (err) => {
+      resolve(!err);
+    });
+    proc.on('error', () => resolve(false));
+  });
+}
+
+async function detectEncoders() {
+  if (detectedEncodersCache) return detectedEncodersCache;
+  const ffmpegPath = getFfmpegPath();
+  const candidates = ['h264_nvenc', 'h264_amf', 'h264_qsv'];
+  const results = await Promise.all(candidates.map(c => probeEncoder(ffmpegPath, c)));
+  const available = candidates.filter((_, i) => results[i]);
+  available.push('libx264');
+  const recommended = available[0];
+  detectedEncodersCache = { available, recommended, labels: ENCODER_LABELS };
+  console.log('[FFmpeg] Detected encoders:', available, '| recommended:', recommended);
+  return detectedEncodersCache;
+}
+
+ipcMain.handle('ffmpeg:detectEncoders', async () => {
+  return detectEncoders();
+});
+
+async function resolveH264Encoder(requested) {
+  const info = await detectEncoders();
+  if (!requested || requested === 'auto') return info.recommended;
+  if (info.available.includes(requested)) return requested;
+  return info.recommended;
+}
+
+const AUDIO_BITRATES = { high: '256k', medium: '192k', draft: '128k' };
+
+function buildVideoCodecArgs(format, encoder, quality = 'high') {
+  const q = ['high', 'medium', 'draft'].includes(quality) ? quality : 'high';
+  if (format === 'webm') {
+    const vp9 = {
+      high:   ['-c:v', 'libvpx-vp9', '-crf', '24', '-b:v', '0', '-deadline', 'good',     '-cpu-used', '2', '-row-mt', '1'],
+      medium: ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0', '-deadline', 'good',     '-cpu-used', '4', '-row-mt', '1'],
+      draft:  ['-c:v', 'libvpx-vp9', '-crf', '36', '-b:v', '0', '-deadline', 'realtime', '-cpu-used', '6', '-row-mt', '1'],
+    };
+    return vp9[q];
+  }
+
+  switch (encoder) {
+    case 'h264_nvenc': {
+      const map = {
+        high:   ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '19', '-b:v', '0'],
+        medium: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '22', '-b:v', '0'],
+        draft:  ['-c:v', 'h264_nvenc', '-preset', 'p2', '-rc', 'vbr', '-cq', '26', '-b:v', '0'],
+      };
+      return map[q];
+    }
+    case 'h264_amf': {
+      const map = {
+        high:   ['-c:v', 'h264_amf', '-quality', 'quality',  '-rc', 'cqp', '-qp_i', '18', '-qp_p', '18'],
+        medium: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21'],
+        draft:  ['-c:v', 'h264_amf', '-quality', 'speed',    '-rc', 'cqp', '-qp_i', '25', '-qp_p', '25'],
+      };
+      return map[q];
+    }
+    case 'h264_qsv': {
+      const map = {
+        high:   ['-c:v', 'h264_qsv', '-preset', 'medium',   '-global_quality', '19'],
+        medium: ['-c:v', 'h264_qsv', '-preset', 'fast',     '-global_quality', '22'],
+        draft:  ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '26'],
+      };
+      return map[q];
+    }
+    default: {
+      const map = {
+        high:   ['-c:v', 'libx264', '-preset', 'medium',   '-crf', '17'],
+        medium: ['-c:v', 'libx264', '-preset', 'fast',     '-crf', '20'],
+        draft:  ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24'],
+      };
+      return map[q];
+    }
+  }
+}
+
+// ─── IPC: Convert WebM to MP4 via FFmpeg (classic mode, GPU-accelerated) ───
+ipcMain.handle('ffmpeg:convert', async (event, webmPath, mp4Path, quality = 'high', requestedEncoder = 'auto') => {
+  try {
+    const ffmpegPath = getFfmpegPath();
+    const encoder = await resolveH264Encoder(requestedEncoder);
+    const vArgs = buildVideoCodecArgs('mp4', encoder, quality);
+    const audioBitrate = AUDIO_BITRATES[quality] || '256k';
+    console.log(`[FFmpeg] Classic convert (${quality}, ${encoder}):`, mp4Path);
 
     return await new Promise((resolve) => {
       let settled = false;
       const done = async (payload) => {
         if (settled) return;
         settled = true;
-        // Always clean up temp WebM whether FFmpeg succeeded or failed
         try { await fsp.unlink(webmPath); } catch (e) {}
         resolve(payload);
       };
 
       const args = [
-        '-y',                        // overwrite
-        '-i', webmPath,              // input
-        '-c:v', 'libx264',           // H.264 video codec
-        '-preset', q.preset,         // speed/quality tradeoff from preset
-        '-crf', q.crf,               // constant rate factor from preset
-        '-pix_fmt', 'yuv420p',       // compatibility with all players
-        '-r', '60',                  // force constant 60fps output
-        '-fps_mode', 'cfr',          // constant frame rate (FFmpeg 6+)
-        '-c:a', 'aac',               // AAC audio codec
-        '-b:a', q.audioBitrate,      // audio bitrate
-        '-movflags', '+faststart',   // web-optimized MP4
-        mp4Path,                     // output
+        '-y',
+        '-i', webmPath,
+        ...vArgs,
+        '-pix_fmt', 'yuv420p',
+        '-r', '60',
+        '-fps_mode', 'cfr',
+        '-c:a', 'aac',
+        '-b:a', audioBitrate,
+        '-movflags', '+faststart',
+        mp4Path,
       ];
 
       const proc = execFile(ffmpegPath, args, { timeout: 300000 }, (err) => {
-        if (err) {
-          done({ success: false, error: err.message });
-        } else {
-          done({ success: true, path: mp4Path });
-        }
+        if (err) done({ success: false, error: err.message });
+        else done({ success: true, path: mp4Path, encoderUsed: encoder });
       });
 
-      proc.on('error', (err) => {
-        done({ success: false, error: err.message });
-      });
+      proc.on('error', (err) => done({ success: false, error: err.message }));
     });
   } catch (err) {
     try { await fsp.unlink(webmPath); } catch (e) {}
     return { success: false, error: err.message };
   }
+});
+
+// ─── IPC: Offline frame-by-frame streaming export directly to FFmpeg ───
+let offlineSession = null;
+
+async function cleanupTempFiles(paths) {
+  for (const p of (paths || [])) {
+    if (p) { try { await fsp.unlink(p); } catch (e) {} }
+  }
+}
+
+ipcMain.handle('offlineExport:start', async (event, opts) => {
+  try {
+    if (offlineSession) {
+      try { offlineSession.proc.kill('SIGKILL'); } catch (e) {}
+      await cleanupTempFiles(offlineSession.tempFiles);
+      offlineSession = null;
+    }
+
+    const {
+      outputPath,
+      format = 'mp4',
+      quality = 'high',
+      encoder: requestedEncoder = 'auto',
+      fps = 60,
+      audioPath,
+      audioStart = 0,
+      duration = 30,
+      normGain = 1,
+      fadeIn = 0,
+      fadeOut = 0,
+      ttsPath = null,
+      ttsDuration = 0,
+      tempFilesToClean = [],
+    } = opts || {};
+
+    if (!outputPath) return { success: false, error: 'Missing outputPath' };
+
+    const ffmpegPath = getFfmpegPath();
+    const encoder = format === 'mp4' ? await resolveH264Encoder(requestedEncoder) : 'libvpx-vp9';
+    const vArgs = buildVideoCodecArgs(format, encoder, quality);
+    const audioBitrate = AUDIO_BITRATES[quality] || '256k';
+
+    const args = [
+      '-y',
+      '-f', 'image2pipe',
+      '-framerate', String(fps),
+      '-c:v', 'mjpeg',
+      '-i', 'pipe:0',
+    ];
+
+    const hasAudio = Boolean(audioPath);
+    const hasTts = Boolean(ttsPath && ttsDuration > 0);
+
+    if (hasAudio) {
+      args.push('-ss', String(Math.max(0, audioStart)), '-t', String(duration), '-i', audioPath);
+    }
+    if (hasTts) {
+      args.push('-i', ttsPath);
+    }
+
+    if (hasAudio) {
+      // Build exact sample-accurate audio filtergraph (norm + fades + smooth TTS ducking)
+      const musicFilters = ['aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'];
+      if (normGain && Math.abs(normGain - 1) > 0.001) {
+        musicFilters.push(`volume=${Number(normGain).toFixed(4)}`);
+      }
+      if (fadeIn > 0) {
+        musicFilters.push(`afade=t=in:st=0:d=${Number(fadeIn).toFixed(3)}`);
+      }
+      if (fadeOut > 0 && duration > fadeOut) {
+        musicFilters.push(`afade=t=out:st=${Math.max(0, duration - fadeOut).toFixed(3)}:d=${Number(fadeOut).toFixed(3)}`);
+      }
+
+      if (hasTts) {
+        const ramp = 0.3;
+        const dEnd = Number(ttsDuration).toFixed(3);
+        const dRestoreEnd = Number(ttsDuration + ramp).toFixed(3);
+        // Smooth 0.3s duck down to 0.15 during TTS, then 0.3s ramp back to 1.0
+        musicFilters.push(
+          `volume='if(lt(t,${ramp}),1-0.85*(t/${ramp}),if(lt(t,${dEnd}),0.15,if(lt(t,${dRestoreEnd}),0.15+0.85*((t-${dEnd})/${ramp}),1)))':eval=frame`
+        );
+        const fc = `[1:a]${musicFilters.join(',')}[music];[2:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[tts];[music][tts]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`;
+        args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
+      } else {
+        const fc = `[1:a]${musicFilters.join(',')}[aout]`;
+        args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
+      }
+    } else {
+      args.push('-map', '0:v:0');
+    }
+
+    args.push(...vArgs, '-pix_fmt', 'yuv420p', '-r', String(fps));
+
+    if (hasAudio) {
+      if (format === 'mp4') {
+        args.push('-c:a', 'aac', '-b:a', audioBitrate);
+      } else {
+        args.push('-c:a', 'libopus', '-b:a', '192k');
+      }
+      args.push('-shortest');
+    }
+
+    if (format === 'mp4') {
+      args.push('-movflags', '+faststart');
+    }
+
+    args.push(outputPath);
+
+    console.log(`[OfflineExport] Spawning FFmpeg (${format}, ${quality}, ${encoder}):`, outputPath);
+    const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'ignore', 'pipe'] });
+
+    const session = {
+      proc,
+      outputPath,
+      encoder,
+      tempFiles: [...tempFilesToClean],
+      stderrTail: '',
+      exited: false,
+      exitCode: null,
+      error: null,
+      cancelled: false,
+      finishedPromise: null,
+    };
+
+    proc.stderr.on('data', (chunk) => {
+      session.stderrTail = (session.stderrTail + chunk.toString()).slice(-2000);
+    });
+
+    proc.stdin.on('error', (err) => {
+      // EPIPE can occur if FFmpeg exits early; handled via exited/error state
+      if (!session.error) session.error = err.message;
+    });
+
+    session.finishedPromise = new Promise((resolve) => {
+      proc.on('error', (err) => {
+        session.exited = true;
+        session.error = err.message;
+        resolve({ code: -1, error: err.message });
+      });
+      proc.on('close', (code) => {
+        session.exited = true;
+        session.exitCode = code;
+        resolve({ code, error: code === 0 ? null : (session.stderrTail.trim() || `FFmpeg exited with code ${code}`) });
+      });
+    });
+
+    offlineSession = session;
+    return { success: true, encoderUsed: encoder };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('offlineExport:writeFrame', async (event, arrayBuffer) => {
+  const session = offlineSession;
+  if (!session || session.cancelled) return { success: false, error: 'Cancelled' };
+  if (session.exited) {
+    return { success: false, error: session.stderrTail.trim() || session.error || 'FFmpeg terminated early' };
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const buf = Buffer.from(arrayBuffer);
+      const ok = session.proc.stdin.write(buf);
+      if (ok) {
+        resolve({ success: true });
+      } else {
+        const onDrain = () => { cleanup(); resolve({ success: true }); };
+        const onClose = () => { cleanup(); resolve({ success: false, error: session.stderrTail.trim() || 'FFmpeg pipe closed' }); };
+        const cleanup = () => {
+          session.proc.stdin.off('drain', onDrain);
+          session.proc.off('close', onClose);
+        };
+        session.proc.stdin.once('drain', onDrain);
+        session.proc.once('close', onClose);
+      }
+    } catch (err) {
+      resolve({ success: false, error: err.message });
+    }
+  });
+});
+
+ipcMain.handle('offlineExport:finish', async () => {
+  const session = offlineSession;
+  if (!session) return { success: false, error: 'No active export session' };
+
+  try {
+    if (!session.exited) {
+      session.proc.stdin.end();
+    }
+    const res = await session.finishedPromise;
+    await cleanupTempFiles(session.tempFiles);
+    offlineSession = null;
+
+    if (session.cancelled) {
+      try { await fsp.unlink(session.outputPath); } catch (e) {}
+      return { success: false, error: 'Cancelled' };
+    }
+    if (res.code === 0) {
+      console.log(`✅ [OfflineExport] Complete (${session.encoder}):`, session.outputPath);
+      return { success: true, path: session.outputPath, encoderUsed: session.encoder };
+    }
+    try { await fsp.unlink(session.outputPath); } catch (e) {}
+    return { success: false, error: res.error || `FFmpeg exited with code ${res.code}` };
+  } catch (err) {
+    await cleanupTempFiles(session.tempFiles);
+    offlineSession = null;
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('offlineExport:cancel', async () => {
+  const session = offlineSession;
+  if (!session) return { success: true };
+  session.cancelled = true;
+  try { session.proc.stdin.destroy(); } catch (e) {}
+  try { session.proc.kill('SIGTERM'); } catch (e) {}
+  setTimeout(() => {
+    if (!session.exited) {
+      try { session.proc.kill('SIGKILL'); } catch (e) {}
+    }
+  }, 1500);
+  await session.finishedPromise;
+  try { await fsp.unlink(session.outputPath); } catch (e) {}
+  await cleanupTempFiles(session.tempFiles);
+  offlineSession = null;
+  return { success: true };
 });
 
 // ─── IPC: Get temp dir path ───

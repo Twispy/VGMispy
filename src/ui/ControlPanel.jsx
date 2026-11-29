@@ -311,7 +311,7 @@ const SHORTCUTS = [
 
 export default function ControlPanel({
   config, onConfigChange, onLoadAudio, onLoadCover, onLoadBackground, onLoadGameImage, onLoadGameplay, onLoadWatermark,
-  onExport, onCancelExport, onFindHighlight, isExporting, exportProgress, exportPhase, exportStartTime,
+  onExport, onCancelExport, onFindHighlight, isExporting, exportProgress, exportPhase, exportStartTime, exportStats, encoderInfo,
   audioName, coverName, bgName, gameImageName, gameplayName, gameplayDuration, bgDuration,
   audioDuration, waveformData,
   normGain,
@@ -396,7 +396,7 @@ export default function ControlPanel({
           <div>
             <div style={{ fontSize: 18, fontWeight: 800, letterSpacing: '-0.03em' }}>🎵 VGM Vinyl Creator</div>
             <div style={{ fontSize: 10, color: 'rgba(241,240,245,0.25)', marginTop: 2, fontFamily: "'Space Mono',monospace" }}>
-              v1.1.0 • Build 10 • 1080×1920
+              v1.2.0 • Offline + GPU • 1080×1920
             </div>
           </div>
           <button
@@ -1404,6 +1404,62 @@ export default function ControlPanel({
       {/* EXPORT */}
       {/* ══════════════════════════════════════ */}
       <Section id="export" title="Export" icon="⬇" open={openSections.export} onToggle={() => toggleSection('export')} sectionRef={el => sectionRefs.current.export = el} accentColor={config.accentColor}>
+        {/* Export Engine Mode */}
+        <div>
+          <div style={label}>Mode de rendu</div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {[
+              { k: 'offline',  l: '⚡ Hors temps réel' },
+              { k: 'realtime', l: '🎥 Temps réel' },
+            ].map(m => {
+              const active = (config.exportMode || 'offline') === m.k;
+              return (
+                <button key={m.k} onClick={() => set('exportMode', m.k)} style={{
+                  flex: 1, padding: '7px 4px', borderRadius: 7, fontSize: 11, fontWeight: 600,
+                  border: active ? `1px solid ${config.accentColor}` : '1px solid rgba(255,255,255,0.07)',
+                  background: active ? config.accentColor + '20' : 'rgba(255,255,255,0.03)',
+                  color: active ? config.accentColor : 'rgba(241,240,245,0.5)',
+                  cursor: 'pointer', fontFamily: "'Outfit',sans-serif",
+                }}>{m.l}</button>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 9, color: 'rgba(241,240,245,0.28)', marginTop: 4, lineHeight: 1.35 }}>
+            {(config.exportMode || 'offline') === 'offline'
+              ? 'Rendu déterministe frame par frame → FFmpeg direct (silencieux, 0 frame sautée, 1 seule compression).'
+              : 'Mode classique MediaRecorder temps réel.'}
+          </div>
+        </div>
+
+        {/* GPU Encoder selection (for MP4) */}
+        {(config.exportFormat || 'mp4') === 'mp4' && encoderInfo && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
+              <div style={{ ...label, marginBottom: 0 }}>Encodeur vidéo</div>
+              {encoderInfo.recommended !== 'libx264' && (
+                <span style={{
+                  fontSize: 9, fontFamily: "'Space Mono',monospace", padding: '1px 5px', borderRadius: 4,
+                  background: 'rgba(74, 222, 128, 0.14)', border: '1px solid rgba(74, 222, 128, 0.35)', color: '#4ade80',
+                }}>GPU OK</span>
+              )}
+            </div>
+            <select
+              value={config.exportEncoder || 'auto'}
+              onChange={e => set('exportEncoder', e.target.value)}
+              style={{ ...input, fontSize: 11, cursor: 'pointer' }}
+            >
+              <option value="auto">
+                ⚡ Auto ({encoderInfo.labels?.[encoderInfo.recommended] || encoderInfo.recommended})
+              </option>
+              {(encoderInfo.available || ['libx264']).map(enc => (
+                <option key={enc} value={enc}>
+                  {encoderInfo.labels?.[enc] || enc}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         {/* Format */}
         <div>
           <div style={label}>Format</div>
@@ -1517,7 +1573,14 @@ export default function ControlPanel({
             onMouseLeave={e => { e.target.style.transform = 'scale(1)'; e.target.style.boxShadow = 'none'; }}
           >
             {isExporting
-              ? `${exportPhase === 'converting' ? '🔄 Converting' : exportPhase === 'saving' ? '💾 Saving' : '⏺ Recording'}...`
+              ? `${
+                  exportPhase === 'preparing'  ? '⚙ Préparation'
+                : exportPhase === 'rendering'  ? '⚡ Rendu'
+                : exportPhase === 'finalizing' ? '📦 Finalisation'
+                : exportPhase === 'converting' ? '🔄 Conversion'
+                : exportPhase === 'saving'     ? '💾 Enregistrement'
+                : '⏺ Enregistrement'
+              }...`
               : `⬇ Export ${(config.exportFormat || 'mp4').toUpperCase()}`}
           </button>
           {isExporting && (
@@ -1559,6 +1622,16 @@ export default function ControlPanel({
                 <span style={{ color: 'rgba(241,240,245,0.3)' }}>écoulé {fmtTime(exportElapsed)}</span>
                 {eta !== null && <span>~{fmtTime(eta)} restant</span>}
               </div>
+              {exportStats && (
+                <div style={{
+                  display: 'flex', justifyContent: 'space-between', fontSize: 9,
+                  color: 'rgba(241,240,245,0.38)', fontFamily: "'Space Mono',monospace",
+                }}>
+                  <span>{exportStats.frame}/{exportStats.totalFrames} f</span>
+                  <span style={{ color: config.accentColor }}>{exportStats.renderFps} fps ({exportStats.speedX.toFixed(1)}×)</span>
+                  <span>{exportStats.encoderUsed}</span>
+                </div>
+              )}
             </div>
           );
         })()}

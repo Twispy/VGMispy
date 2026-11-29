@@ -4,6 +4,7 @@ import PreviewTimeline from './ui/PreviewTimeline';
 import { createRenderer } from './engine/CanvasRenderer';
 import { createAudioAnalyzer } from './engine/AudioAnalyzer';
 import { createExporter } from './engine/VideoExporter';
+import { createOfflineExporter } from './engine/OfflineExporter';
 import { findBestHighlight } from './engine/highlightDetector';
 import { getExportWarnings } from './engine/exportChecklist';
 import Anthropic from '@anthropic-ai/sdk';
@@ -100,6 +101,8 @@ const DEFAULT_CONFIG = {
   beatSyncTypes: ['zoom'],
   exportFormat: 'mp4',
   exportQuality: 'high',
+  exportMode: 'offline',     // 'offline' (frame-by-frame GPU pipe) | 'realtime' (classic MediaRecorder)
+  exportEncoder: 'auto',     // 'auto' | 'h264_nvenc' | 'h264_amf' | 'h264_qsv' | 'libx264'
   exportStart: 0,
   exportEnd: 30,
   exportFadeIn: 0,
@@ -151,6 +154,8 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportPhase, setExportPhase] = useState('');
   const [exportStartTime, setExportStartTime] = useState(null);
+  const [exportStats, setExportStats] = useState(null);
+  const [encoderInfo, setEncoderInfo] = useState(null);
   const [loopPreview, setLoopPreview] = useState(false);
   const loopPreviewRef = useRef(false);
   const [safeZoneMode, setSafeZoneMode] = useState(null); // null | 'tiktok' | 'shorts'
@@ -167,6 +172,8 @@ export default function App() {
   const rendererRef = useRef(null);
   const analyzerRef = useRef(null);
   const exporterRef = useRef(null);
+  const offlineExporterRef = useRef(null);
+  const audioFileRef = useRef(null);
   const bgVideoRef = useRef(null);
   const audioUrlRef = useRef(null);
   const coverUrlRef = useRef(null);
@@ -201,13 +208,23 @@ export default function App() {
   const timelineTimeRef = useRef(null);   // direct DOM update for timeline time label
 
   // ══════════════════════════════════════════
-  // NORMALIZATION
+  // NORMALIZATION + GPU ENCODER DETECTION
   // ══════════════════════════════════════════
   const [normGain, setNormGain] = useState(1);
+  const normGainRef = useRef(1);
   useEffect(() => {
+    normGainRef.current = normGain;
     const gain = config.normalizeAudio ? normGain : 1;
     analyzerRef.current?.setNormGain(gain);
   }, [config.normalizeAudio, normGain]);
+
+  useEffect(() => {
+    if (window.electronAPI?.detectEncoders) {
+      window.electronAPI.detectEncoders().then(info => {
+        if (info) setEncoderInfo(info);
+      }).catch(() => {});
+    }
+  }, []);
 
   // ══════════════════════════════════════════
   // CREDENTIALS PERSISTENCE
@@ -246,6 +263,7 @@ export default function App() {
 
     analyzerRef.current = createAudioAnalyzer();
     exporterRef.current = createExporter();
+    offlineExporterRef.current = createOfflineExporter();
 
     // Audio bands + frequency data + time → driven by renderer's active loop
     // (works in both rAF preview AND setInterval 60fps export when window is minimized)
@@ -427,6 +445,7 @@ export default function App() {
 
     const url = URL.createObjectURL(file);
     audioUrlRef.current = url;
+    audioFileRef.current = file;
     audioPathRef.current = explicitPath || file.path || null; // Electron exposes .path on File — used to reload later (batch queue / project)
     setAudioName(file.name);
     setIsPlaying(false);
@@ -781,11 +800,13 @@ export default function App() {
     if (fadeOutTimerRef.current) { clearTimeout(fadeOutTimerRef.current); fadeOutTimerRef.current = null; }
     if (ttsExportElRef.current) { try { ttsExportElRef.current.pause(); } catch (_) {} ttsExportElRef.current = null; }
     isExportingRef.current = false;
+    offlineExporterRef.current?.cancelExport();
     exporterRef.current?.cancelExport();
     audioRef.current?.pause();
     analyzerRef.current?.resetFades();
     analyzerRef.current?.duckGain(1.0, 0.05);
     rendererRef.current?.resetFade();
+    setExportStats(null);
     setIsPlaying(false);
   }, []);
 
@@ -838,8 +859,57 @@ export default function App() {
     isExportingRef.current = true;
     setIsExporting(true);
     setExportProgress(0);
+    setExportStats(null);
     setExportStartTime(Date.now());
 
+    // ── OFFLINE FRAME-BY-FRAME + HARDWARE GPU PATH (default in Electron) ──
+    const useOffline = window.electronAPI?.isElectron && (cfg.exportMode || 'offline') === 'offline';
+    if (useOffline) {
+      // Silent export: stop any preview playback first
+      audio.pause();
+      window.speechSynthesis.cancel();
+      hookVoiceRef.current?.pause();
+      setIsPlaying(false);
+
+      let ttsBlobUrl = null;
+      if (cfg.showHookIntro && cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs') {
+        ttsBlobUrl = await generateElevenLabsVoice();
+      }
+
+      await offlineExporterRef.current.runExport({
+        renderer,
+        config: cfg,
+        audioFile: audioFileRef.current,
+        audioPath: audioPathRef.current,
+        audioDuration,
+        normGain: normGainRef.current,
+        bgVideo: bgVideoRef.current,
+        gameplayVideo: gameplayVideoRef.current,
+        ttsBlobUrl,
+        outputPath: opts.outputPath || null,
+      }, {
+        onProgress: (p) => setExportProgress(p),
+        onPhase: (phase) => setExportPhase(phase),
+        onStats: (stats) => setExportStats(stats),
+        onComplete: (result) => {
+          isExportingRef.current = false;
+          setIsExporting(false);
+          setExportPhase('');
+          setExportStartTime(null);
+          setExportStats(null);
+          if (result.success) {
+            console.log(`Offline export complete (${result.encoderUsed}):`, result.path);
+          } else if (result.error !== 'Cancelled') {
+            if (opts.silent) console.error('Batch offline export error:', result.error);
+            else alert('Export error: ' + result.error);
+          }
+          opts.onDone?.(result);
+        },
+      });
+      return;
+    }
+
+    // ── CLASSIC REAL-TIME MEDIARECORDER PATH (fallback / browser mode) ──
     // Pre-generate ElevenLabs TTS and connect a fresh Audio element to the export stream
     let ttsExportEl = null;
     if (cfg.showHookIntro && cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs') {
@@ -870,10 +940,6 @@ export default function App() {
     await analyzerRef.current.resume();
     analyzerRef.current.scheduleFades(fadeInDur, fadeOutDur, duration);
 
-    // Wait for playback to actually start before recording — otherwise the
-    // recorder can begin (and its duration countdown start ticking) before
-    // the audio/fade-in/hook have kicked in, cutting off the beginning or
-    // desyncing audio depending on how long decode/seek takes.
     try {
       await audio.play();
     } catch (e) {
@@ -882,12 +948,10 @@ export default function App() {
     renderer.setPlaying(true);
     setIsPlaying(true);
 
-    // Visual fade-in synced with audio fade-in (0 = no forced fade)
     if (fadeInDur > 0) {
       renderer.startFadeIn(fadeInDur);
     }
 
-    // Play TTS simultaneously with music start, duck music while speaking
     if (ttsExportEl) {
       analyzerRef.current.duckGain(0.15);
       ttsExportEl.play().catch(e => console.warn('[TTS] export play failed:', e));
@@ -900,6 +964,7 @@ export default function App() {
       duration,
       format: cfg.exportFormat || 'mp4',
       quality: cfg.exportQuality || 'high',
+      encoder: cfg.exportEncoder || 'auto',
       outputPath: opts.outputPath || null,
     }, {
       onProgress: (p) => setExportProgress(p),
@@ -910,6 +975,7 @@ export default function App() {
         setIsExporting(false);
         setExportPhase('');
         setExportStartTime(null);
+        setExportStats(null);
         audio.pause();
         renderer.setPlaying(false);
         renderer.resetFade();
@@ -1982,6 +2048,8 @@ export default function App() {
         exportProgress={exportProgress}
         exportPhase={exportPhase}
         exportStartTime={exportStartTime}
+        exportStats={exportStats}
+        encoderInfo={encoderInfo}
         audioName={audioName}
         coverName={coverName}
         bgName={bgName}

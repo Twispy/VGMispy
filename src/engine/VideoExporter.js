@@ -52,6 +52,7 @@ export function createExporter() {
       duration = 30,
       format = 'mp4',
       quality = 'high',
+      encoder = 'auto',
       outputPath = null,
     } = options;
 
@@ -104,7 +105,7 @@ export function createExporter() {
       runCleanupOnce();
 
       if (format === 'mp4' && window.electronAPI?.isElectron) {
-        await saveAsMp4(blob, quality);
+        await saveAsMp4(blob, quality, encoder);
       } else if (window.electronAPI?.isElectron) {
         await saveAsWebm(blob);
       } else {
@@ -141,8 +142,8 @@ export function createExporter() {
     );
   }
 
-  // ── Save as MP4 (Electron + FFmpeg) ──
-  async function saveAsMp4(blob, quality) {
+  // ── Save as MP4 (Electron + FFmpeg, GPU-accelerated) ──
+  async function saveAsMp4(blob, quality, encoder = 'auto') {
     phaseCallback('converting');
 
     // 1. Ask user where to save the MP4 (unless a batch run already knows the path)
@@ -162,10 +163,10 @@ export function createExporter() {
       return;
     }
 
-    // 3. Convert via FFmpeg (propagating quality preset)
+    // 3. Convert via FFmpeg (propagating quality preset + GPU encoder)
     console.log('🔄 Converting WebM → MP4...');
     phaseCallback('converting');
-    const convertResult = await window.electronAPI.convertToMp4(tempWebm, mp4Path, quality);
+    const convertResult = await window.electronAPI.convertToMp4(tempWebm, mp4Path, quality, encoder);
 
     if (convertResult.success) {
       console.log('✅ MP4 saved:', convertResult.path);
