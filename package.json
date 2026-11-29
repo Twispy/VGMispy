@@ -1,6 +1,6 @@
 {
   "name": "vgm-vinyl-creator",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "VGM Vinyl Creator — Create YouTube Shorts/Reels with spinning vinyl, audio visualizer, and retro gaming vibes",
   "main": "electron/main.cjs",
   "author": "Twispy",

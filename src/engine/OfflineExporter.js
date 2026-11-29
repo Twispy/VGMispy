@@ -1,49 +1,51 @@
 // ═══════════════════════════════════════════════════════════════
-// Offline Frame-by-Frame Exporter
-// Renders every frame deterministically at 60fps and streams JPEG
-// frames directly to FFmpeg stdin with hardware GPU encoding
-// (NVIDIA NVENC / AMD AMF / Intel QuickSync / libx264 fallback)
-// and single-pass lossless-source audio muxing.
+// Offline Frame-by-Frame Exporter (v1.2.1 — Zero-OOM, Zero-Seek)
+// - Audio PCM decoded by FFmpeg in main process (no renderer OfflineAudioContext)
+// - Background & gameplay videos decoded sequentially by FFmpeg RGBA pipes
+//   (no HTML5 <video> random keyframe seeking or GPU decoder contention)
+// - Canvas JPEG frames streamed directly to FFmpeg GPU/CPU encoder in 1 pass
 // ═══════════════════════════════════════════════════════════════
 
 import { createOfflineAudioFFT } from './OfflineAudioFFT';
 
-function canvasToJpegBuffer(canvas, quality = 0.96) {
+function blobToArrayBufferSafe(blob) {
+  // FileReader is rock-solid in Electron 28 (avoids blob.arrayBuffer instability)
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('FileReader failed on frame blob'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function canvasToJpegBuffer(canvas, quality = 0.94) {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (!blob) return reject(new Error('Canvas frame encode failed'));
-      blob.arrayBuffer().then(resolve, reject);
+      blobToArrayBufferSafe(blob).then(resolve, reject);
     }, 'image/jpeg', quality);
   });
 }
 
-function seekVideoDeterministic(video, targetTime, timeoutMs = 150) {
-  if (!video || video.readyState < 1 || !isFinite(targetTime)) return Promise.resolve();
-  if (Math.abs(video.currentTime - targetTime) < 0.008) return Promise.resolve();
-
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      video.removeEventListener('seeked', finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    video.addEventListener('seeked', finish, { once: true });
-    try {
-      video.currentTime = targetTime;
-    } catch (_) {
-      finish();
-    }
-  });
-}
-
-async function decodeAudioBufferFromArrayBuffer(arrayBuffer) {
-  const ctx = new OfflineAudioContext(1, 44100, 44100);
-  // Slice so original buffer stays untouched if needed elsewhere
-  return ctx.decodeAudioData(arrayBuffer.slice(0));
+function createFrameCanvas(width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const imageData = ctx.createImageData(width, height);
+  return {
+    canvas,
+    putRgba(rgbaBytes) {
+      if (!rgbaBytes) return;
+      const u8 = rgbaBytes instanceof Uint8Array
+        ? rgbaBytes
+        : new Uint8Array(rgbaBytes.buffer || rgbaBytes, rgbaBytes.byteOffset || 0, rgbaBytes.byteLength || rgbaBytes.length);
+      if (u8.length === imageData.data.length) {
+        imageData.data.set(u8);
+        ctx.putImageData(imageData, 0, 0);
+      }
+    },
+  };
 }
 
 export function createOfflineExporter() {
@@ -59,7 +61,9 @@ export function createOfflineExporter() {
       audioDuration,
       normGain = 1,
       bgVideo,
+      bgPath,
       gameplayVideo,
+      gameplayPath,
       ttsBlobUrl = null,
       outputPath: presetOutputPath = null,
     } = params;
@@ -87,13 +91,14 @@ export function createOfflineExporter() {
     const totalFrames = Math.max(1, Math.round(duration * fps));
     const fadeIn = Math.max(0, config.exportFadeIn || 0);
     const fadeOut = Math.max(0, config.exportFadeOut || 0);
-    const effectiveNormGain = config.normalizeAudio ? (normGain || 1) : 1;
 
     const tempFilesToClean = [];
     let bgWasPlaying = false;
     let gpWasPlaying = false;
     let offlineStarted = false;
     let ffmpegStarted = false;
+    let swappedBg = false;
+    let swappedGp = false;
 
     try {
       // 1. Ask user for destination BEFORE heavy work (unless batch provided outputPath)
@@ -107,77 +112,147 @@ export function createOfflineExporter() {
 
       onPhase('preparing');
 
-      // 2. Load audio ArrayBuffer for deterministic offline FFT
-      let audioArrayBuffer = null;
+      // 2. Ensure audio has a disk path for FFmpeg
       let resolvedAudioPath = audioPath || null;
-
-      if (audioFile) {
-        audioArrayBuffer = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = () => reject(new Error('Impossible de lire le fichier audio'));
-          reader.readAsArrayBuffer(audioFile);
-        });
-        // If audio came without a real disk path (e.g. web drop), write temp file for FFmpeg
-        if (!resolvedAudioPath) {
-          const tmpRes = await window.electronAPI.writeTemp(audioFile.name || 'audio.mp3', audioArrayBuffer);
-          if (!tmpRes.success) throw new Error('Temp audio write failed: ' + tmpRes.error);
-          resolvedAudioPath = tmpRes.path;
-          tempFilesToClean.push(tmpRes.path);
-        }
-      } else if (resolvedAudioPath) {
-        const readRes = await window.electronAPI.readFile(resolvedAudioPath);
-        if (!readRes.success) throw new Error('Audio introuvable : ' + resolvedAudioPath);
-        // Convert Node Buffer/Uint8Array returned over IPC into exact ArrayBuffer slice
-        const u8 = new Uint8Array(readRes.data);
-        audioArrayBuffer = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-      } else {
+      if (!resolvedAudioPath && audioFile) {
+        const arrBuf = await blobToArrayBufferSafe(audioFile);
+        const tmpRes = await window.electronAPI.writeTemp(audioFile.name || 'audio.mp3', arrBuf);
+        if (!tmpRes.success) throw new Error('Temp audio write failed: ' + tmpRes.error);
+        resolvedAudioPath = tmpRes.path;
+        tempFilesToClean.push(tmpRes.path);
+      }
+      if (!resolvedAudioPath) {
         throw new Error('Aucun fichier audio chargé.');
       }
 
       if (cancelled) throw new Error('Cancelled');
 
-      const audioBuffer = await decodeAudioBufferFromArrayBuffer(audioArrayBuffer);
-      const fft = createOfflineAudioFFT(audioBuffer);
+      // 3. Decode exported audio slice via FFmpeg in main process (zero renderer OOM!)
+      const pcmRes = await window.electronAPI.offlineExportDecodeAudio({
+        audioPath: resolvedAudioPath,
+        startTime,
+        duration,
+      });
+      if (!pcmRes.success) {
+        throw new Error('Décodage audio FFmpeg échoué : ' + pcmRes.error);
+      }
 
-      // Compute exact peak normalization gain directly from decoded buffer
-      // (guarantees accuracy in batch mode even before waveform worker finishes)
-      let resolvedNormGain = effectiveNormGain;
+      const fft = createOfflineAudioFFT({
+        sampleRate: pcmRes.sampleRate,
+        pcmInt16: pcmRes.pcmInt16,
+      });
+
+      // Exact peak normalization gain computed in main process
+      let resolvedNormGain = 1;
       if (config.normalizeAudio) {
-        let peak = 0;
-        for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-          const ch = audioBuffer.getChannelData(c);
-          for (let i = 0; i < ch.length; i++) {
-            const a = Math.abs(ch[i]);
-            if (a > peak) peak = a;
-          }
-        }
-        if (peak > 0) {
+        if (pcmRes.peak && pcmRes.peak > 0) {
           const TARGET_PEAK = Math.pow(10, -1 / 20); // -1 dBFS
-          resolvedNormGain = Math.min(TARGET_PEAK / peak, 4.0);
+          resolvedNormGain = Math.min(TARGET_PEAK / pcmRes.peak, 4.0);
         } else {
-          resolvedNormGain = 1;
+          resolvedNormGain = normGain || 1;
         }
       }
 
-      // 3. Prepare ElevenLabs TTS audio temp file & exact duration (if enabled)
+      // 4. Prepare ElevenLabs TTS temp file & exact duration via FFmpeg (no OfflineAudioContext)
       let ttsPath = null;
       let ttsDuration = 0;
       if (ttsBlobUrl) {
-        const ttsRes = await fetch(ttsBlobUrl);
-        const ttsArr = await ttsRes.arrayBuffer();
-        const ttsAudioBuf = await decodeAudioBufferFromArrayBuffer(ttsArr);
-        ttsDuration = ttsAudioBuf.duration || 0;
+        const ttsResp = await fetch(ttsBlobUrl);
+        const ttsBlob = await ttsResp.blob();
+        const ttsArr = await blobToArrayBufferSafe(ttsBlob);
         const tmpTts = await window.electronAPI.writeTemp('hook-tts.mp3', ttsArr);
         if (tmpTts.success) {
           ttsPath = tmpTts.path;
           tempFilesToClean.push(tmpTts.path);
+          const probe = await window.electronAPI.offlineExportProbeDuration(ttsPath);
+          ttsDuration = probe?.duration || 0;
         }
       }
 
       if (cancelled) throw new Error('Cancelled');
 
-      // 4. Start FFmpeg streaming process
+      // 5. Open sequential FFmpeg RGBA video readers for background / gameplay videos
+      const useBgVideo = (config.bgMode || 'file') === 'file' && bgVideo && bgPath;
+      const useGpVideo = config.showGameplay !== false && gameplayVideo && gameplayPath;
+
+      if (bgVideo && !bgVideo.paused) { bgWasPlaying = true; bgVideo.pause(); }
+      if (gameplayVideo && !gameplayVideo.paused) { gpWasPlaying = true; gameplayVideo.pause(); }
+
+      const videoFps = 30; // 30fps sequential read → reused across 2 output frames at 60fps
+      let bgReaderId = null;
+      let gpReaderId = null;
+      let bgFrameBuf = null;
+      let gpFrameBuf = null;
+
+      const sameVideoAndTrim = useBgVideo && useGpVideo
+        && bgPath === gameplayPath
+        && (config.bgTrimStart || 0) === (config.gameplayTrimStart || 0)
+        && (config.bgTrimEnd || 0) === (config.gameplayTrimEnd || 0);
+
+      if (sameVideoAndTrim) {
+        // Single FFmpeg decoder shared by both background and gameplay!
+        const w = 480, h = 270;
+        const res = await window.electronAPI.offlineExportOpenVideo({
+          id: 'shared',
+          videoPath: bgPath,
+          trimStart: config.bgTrimStart || 0,
+          trimEnd: config.bgTrimEnd || 0,
+          width: w,
+          height: h,
+          fps: videoFps,
+        });
+        if (res.success) {
+          bgReaderId = 'shared';
+          gpReaderId = 'shared';
+          bgFrameBuf = createFrameCanvas(w, h);
+          gpFrameBuf = bgFrameBuf;
+          renderer.setBackgroundVideo(bgFrameBuf.canvas);
+          renderer.setGameplayVideo(gpFrameBuf.canvas);
+          swappedBg = true;
+          swappedGp = true;
+        }
+      } else {
+        if (useBgVideo) {
+          const w = 360, h = 640; // blurred background — 360×640 is indistinguishable and blazing fast
+          const res = await window.electronAPI.offlineExportOpenVideo({
+            id: 'bg',
+            videoPath: bgPath,
+            trimStart: config.bgTrimStart || 0,
+            trimEnd: config.bgTrimEnd || 0,
+            width: w,
+            height: h,
+            fps: videoFps,
+          });
+          if (res.success) {
+            bgReaderId = 'bg';
+            bgFrameBuf = createFrameCanvas(w, h);
+            renderer.setBackgroundVideo(bgFrameBuf.canvas);
+            swappedBg = true;
+          }
+        }
+        if (useGpVideo) {
+          const w = 480, h = 270;
+          const res = await window.electronAPI.offlineExportOpenVideo({
+            id: 'gp',
+            videoPath: gameplayPath,
+            trimStart: config.gameplayTrimStart || 0,
+            trimEnd: config.gameplayTrimEnd || 0,
+            width: w,
+            height: h,
+            fps: videoFps,
+          });
+          if (res.success) {
+            gpReaderId = 'gp';
+            gpFrameBuf = createFrameCanvas(w, h);
+            renderer.setGameplayVideo(gpFrameBuf.canvas);
+            swappedGp = true;
+          }
+        }
+      }
+
+      if (cancelled) throw new Error('Cancelled');
+
+      // 6. Start FFmpeg output encoder process
       const startRes = await window.electronAPI.offlineExportStart({
         outputPath,
         format,
@@ -201,24 +276,10 @@ export function createOfflineExporter() {
       ffmpegStarted = true;
       const encoderUsed = startRes.encoderUsed || encoder;
 
-      // 5. Pause live background/gameplay videos so we control their exact frame position
-      const useBgVideo = (config.bgMode || 'file') === 'file' && bgVideo && bgVideo.readyState >= 1;
-      const useGpVideo = config.showGameplay !== false && gameplayVideo && gameplayVideo.readyState >= 1;
-
-      if (useBgVideo) {
-        bgWasPlaying = !bgVideo.paused;
-        bgVideo.pause();
-      }
-      if (useGpVideo) {
-        gpWasPlaying = !gameplayVideo.paused;
-        gameplayVideo.pause();
-      }
-
-      // 6. Switch renderer to deterministic offline mode
+      // 7. Enter deterministic offline rendering mode (sets isPlaying = true internally)
       renderer.setConfig(config);
       renderer.beginOfflineExport();
       offlineStarted = true;
-      renderer.setPlaying(true);
       if (fadeIn > 0) renderer.startFadeIn(fadeIn);
 
       onPhase('rendering');
@@ -233,7 +294,7 @@ export function createOfflineExporter() {
       const renderStartWall = performance.now();
       const dt = 1 / fps;
 
-      // 7. Frame-by-frame deterministic render + pipelined FFmpeg streaming
+      // 8. Frame-by-frame deterministic render + pipelined FFmpeg streaming
       for (let f = 0; f < totalFrames; f++) {
         if (cancelled) break;
 
@@ -253,12 +314,12 @@ export function createOfflineExporter() {
           fadeEnv *= Math.max(0, (duration - elapsed) / fadeOut);
         }
 
-        // Exact deterministic FFT sample
-        const { bands, freqData, timeData } = fft.sampleAt(audioTime, resolvedNormGain * fadeEnv);
+        // Exact deterministic FFT sample (elapsed is relative to the decoded slice!)
+        const { bands, freqData, timeData } = fft.sampleAt(elapsed, resolvedNormGain * fadeEnv);
         renderer.setBands(bands);
         renderer.setFreqData(freqData);
         renderer.setTimeDomainData(timeData);
-        renderer.setAudioTime(audioTime, audioDuration || audioBuffer.duration);
+        renderer.setAudioTime(audioTime, audioDuration || duration);
 
         // Deterministic transient beat detection (virtual clock)
         if (config.beatEffects !== false) {
@@ -287,29 +348,36 @@ export function createOfflineExporter() {
           }
         }
 
-        // Deterministic seek for background / gameplay videos (parallel if both present)
-        if (useBgVideo || useGpVideo) {
-          const seeks = [];
-          if (useBgVideo) {
-            const tStart = config.bgTrimStart || 0;
-            const tEnd = (config.bgTrimEnd && config.bgTrimEnd > tStart) ? config.bgTrimEnd : (bgVideo.duration || 1);
-            const loopDur = Math.max(0.05, tEnd - tStart);
-            seeks.push(seekVideoDeterministic(bgVideo, tStart + (elapsed % loopDur)));
+        // Advance sequential FFmpeg video decoders at 30fps (every 2nd output frame)
+        if (f % 2 === 0) {
+          if (bgReaderId === 'shared') {
+            const raw = await window.electronAPI.offlineExportReadVideoFrame('shared');
+            if (raw) bgFrameBuf.putRgba(raw);
+          } else {
+            const reads = [];
+            if (bgReaderId) {
+              reads.push(
+                window.electronAPI.offlineExportReadVideoFrame(bgReaderId).then(raw => {
+                  if (raw) bgFrameBuf.putRgba(raw);
+                })
+              );
+            }
+            if (gpReaderId) {
+              reads.push(
+                window.electronAPI.offlineExportReadVideoFrame(gpReaderId).then(raw => {
+                  if (raw) gpFrameBuf.putRgba(raw);
+                })
+              );
+            }
+            if (reads.length > 0) await Promise.all(reads);
           }
-          if (useGpVideo) {
-            const tStart = config.gameplayTrimStart || 0;
-            const tEnd = (config.gameplayTrimEnd && config.gameplayTrimEnd > tStart) ? config.gameplayTrimEnd : (gameplayVideo.duration || 1);
-            const loopDur = Math.max(0.05, tEnd - tStart);
-            seeks.push(seekVideoDeterministic(gameplayVideo, tStart + (elapsed % loopDur)));
-          }
-          await Promise.all(seeks);
         }
 
         // Render frame onto 1080×1920 canvas
         renderer.renderOfflineFrame(dt);
 
-        // Encode canvas frame to high-quality JPEG (off-thread in Chromium, ~40x lighter than raw RGBA)
-        const jpegBuf = await canvasToJpegBuffer(renderer.canvas, 0.96);
+        // Encode canvas frame to high-quality JPEG via FileReader
+        const jpegBuf = await canvasToJpegBuffer(renderer.canvas, 0.94);
 
         // Wait for previous frame's IPC write before queuing the next (pipelined backpressure)
         const prevWrite = await pendingWritePromise;
@@ -326,7 +394,6 @@ export function createOfflineExporter() {
           const speedX = ((f + 1) / fps) / wallSec;
           onProgress(Math.min((f + 1) / totalFrames, 0.99));
           onStats({ frame: f + 1, totalFrames, renderFps, speedX, encoderUsed });
-          // Yield to browser paint/click handlers
           await new Promise(r => setTimeout(r, 0));
         }
       }
@@ -355,6 +422,8 @@ export function createOfflineExporter() {
     } catch (err) {
       if (ffmpegStarted) {
         try { await window.electronAPI.offlineExportCancel(); } catch (_) {}
+      } else {
+        try { await window.electronAPI.offlineExportCloseVideos(); } catch (_) {}
       }
       if (cancelled || err.message === 'Cancelled') {
         onComplete({ success: false, error: 'Cancelled' });
@@ -364,8 +433,10 @@ export function createOfflineExporter() {
       }
     } finally {
       active = false;
+      try { await window.electronAPI.offlineExportCloseVideos(); } catch (_) {}
+      if (swappedBg && bgVideo) renderer.setBackgroundVideo(bgVideo);
+      if (swappedGp && gameplayVideo) renderer.setGameplayVideo(gameplayVideo);
       if (offlineStarted) {
-        renderer.setPlaying(false);
         renderer.endOfflineExport();
       }
       if (bgWasPlaying && bgVideo) bgVideo.play().catch(() => {});

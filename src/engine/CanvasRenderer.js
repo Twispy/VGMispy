@@ -139,6 +139,8 @@ export function createRenderer(canvas) {
   function setTimeDomainData(d) { timeDomainData = d; }
   function setAudioTime(current, total) { audioCurrentTime = current; audioDuration = total; }
   function setPlaying(p) {
+    // Ignore React preview-state sync while offline export owns the simulation clock
+    if (offlineMode) return;
     if (p && !isPlaying) {
       startTime = null;
       introGlitchFired = false;
@@ -362,7 +364,7 @@ export function createRenderer(canvas) {
         bgImageCacheKey = cacheKey;
       }
       ctx.drawImage(bgImageCache, 0, 0);
-    } else if (bgType === 'video' && bgVideo && bgVideo.readyState >= 2) {
+    } else if (bgType === 'video' && bgVideo && (!('readyState' in bgVideo) || bgVideo.readyState >= 2)) {
       // Blur at half-resolution (540×960) with cover aspect ratio (~4x faster than full-res blur)
       bgCtx.clearRect(0, 0, 540, 960);
       drawImageCover(bgCtx, bgVideo, 0, 0, 540, 960);
@@ -718,9 +720,13 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  // ── Helper: draw gameplay video inside a given rect ──
+  // ── Helper: draw gameplay video (HTMLVideoElement or offline RGBA Canvas) inside a given rect ──
   function drawGameplayInRect(gx, gy, gw, gh, gr) {
-    if (!config.showGameplay || !gameplayVideo || gameplayVideo.readyState < 2) return false;
+    if (!config.showGameplay || !gameplayVideo) return false;
+    if ('readyState' in gameplayVideo && gameplayVideo.readyState < 2) return false;
+    const vidW = gameplayVideo.videoWidth || gameplayVideo.width;
+    const vidH = gameplayVideo.videoHeight || gameplayVideo.height;
+    if (!vidW || !vidH) return false;
 
     ctx.save();
     roundRect(ctx, gx, gy, gw, gh, gr);
@@ -734,11 +740,11 @@ export function createRenderer(canvas) {
     const drawX = gx - (drawW - gw) / 2 + gpPanX;
     const drawY = gy - (drawH - gh) / 2 + gpPanY;
 
-    const vAspect = gameplayVideo.videoWidth / gameplayVideo.videoHeight;
+    const vAspect = vidW / vidH;
     const wAspect = drawW / drawH;
-    let sx = 0, sy = 0, sw = gameplayVideo.videoWidth, sh = gameplayVideo.videoHeight;
-    if (vAspect > wAspect) { sw = sh * wAspect; sx = (gameplayVideo.videoWidth - sw) / 2; }
-    else { sh = sw / wAspect; sy = (gameplayVideo.videoHeight - sh) / 2; }
+    let sx = 0, sy = 0, sw = vidW, sh = vidH;
+    if (vAspect > wAspect) { sw = sh * wAspect; sx = (vidW - sw) / 2; }
+    else { sh = sw / wAspect; sy = (vidH - sh) / 2; }
 
     // Gameplay color filters
     const brightness  = config.gameplayBrightness  ?? 1;
@@ -2257,6 +2263,7 @@ export function createRenderer(canvas) {
    */
   function beginOfflineExport() {
     offlineMode = true;
+    isPlaying = true;
     if (animFrame) { cancelAnimationFrame(animFrame); animFrame = null; }
     if (exportInterval) { clearInterval(exportInterval); exportInterval = null; }
     captureStreamTrack = null;
@@ -2293,6 +2300,7 @@ export function createRenderer(canvas) {
    */
   function endOfflineExport() {
     offlineMode = false;
+    isPlaying = false;
     fadeMode = 'none';
     fadeAlpha = 0;
     lastTimestamp = performance.now();

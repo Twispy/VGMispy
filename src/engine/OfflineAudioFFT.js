@@ -1,9 +1,8 @@
 // ═══════════════════════════════════════════════════════════════
 // Offline Audio FFT Analyzer
-// Deterministic Web-Audio-spec AnalyserNode emulation from a decoded
-// AudioBuffer. Computes exact frequency bands, spectrum, and waveform
-// at any timestamp t — enabling faster-than-realtime, zero-drift
-// frame-by-frame video export.
+// Deterministic Web-Audio-spec AnalyserNode emulation from either
+// FFmpeg-decoded mono Int16 PCM ({ sampleRate, pcmInt16 }) or a
+// decoded AudioBuffer. Zero per-frame allocations.
 // ═══════════════════════════════════════════════════════════════
 
 const FFT_SIZE = 1024;
@@ -49,24 +48,39 @@ for (let i = 0; i < BIN_COUNT; i++) {
 }
 
 /**
- * Create a zero-allocation deterministic analyzer from a decoded AudioBuffer.
- * @param {AudioBuffer} audioBuffer
+ * Create a zero-allocation deterministic analyzer from FFmpeg Int16 PCM
+ * ({ sampleRate, pcmInt16: Int16Array | Uint8Array }) OR an AudioBuffer.
  */
-export function createOfflineAudioFFT(audioBuffer) {
-  const sampleRate = audioBuffer.sampleRate;
-  const length = audioBuffer.length;
-  const numChannels = audioBuffer.numberOfChannels;
+export function createOfflineAudioFFT(source) {
+  let sampleRate = 22050;
+  let length = 0;
+  let readSample;
 
-  // Pre-mix down to mono Float32Array for fast sequential lookups
-  const mono = new Float32Array(length);
-  if (numChannels === 1) {
-    mono.set(audioBuffer.getChannelData(0));
+  if (source && source.pcmInt16) {
+    sampleRate = source.sampleRate || 22050;
+    const raw = source.pcmInt16;
+    const i16 = raw instanceof Int16Array
+      ? raw
+      : new Int16Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 2));
+    length = i16.length;
+    const invInt16 = 1 / 32768;
+    readSample = (idx) => (idx >= 0 && idx < length) ? i16[idx] * invInt16 : 0;
   } else {
-    const inv = 1 / numChannels;
-    for (let c = 0; c < numChannels; c++) {
-      const ch = audioBuffer.getChannelData(c);
-      for (let i = 0; i < length; i++) mono[i] += ch[i] * inv;
+    // Fallback: Web Audio AudioBuffer
+    sampleRate = source.sampleRate;
+    length = source.length;
+    const numChannels = source.numberOfChannels;
+    const mono = new Float32Array(length);
+    if (numChannels === 1) {
+      mono.set(source.getChannelData(0));
+    } else {
+      const inv = 1 / numChannels;
+      for (let c = 0; c < numChannels; c++) {
+        const ch = source.getChannelData(c);
+        for (let i = 0; i < length; i++) mono[i] += ch[i] * inv;
+      }
     }
+    readSample = (idx) => (idx >= 0 && idx < length) ? mono[idx] : 0;
   }
 
   // Reusable working buffers (0 allocations per frame)
@@ -81,8 +95,8 @@ export function createOfflineAudioFFT(audioBuffer) {
   const midEnd = Math.floor(BIN_COUNT * 0.45);
 
   /**
-   * Sample frequency bands, normalized spectrum, and waveform at exact audio timestamp.
-   * @param {number} timeSec - Position in the audio track (seconds)
+   * Sample frequency bands, normalized spectrum, and waveform at timestamp relative to PCM start.
+   * @param {number} timeSec - Position in the decoded PCM slice (seconds)
    * @param {number} gain - Effective linear gain (normalization * fade envelope)
    */
   function sampleAt(timeSec, gain = 1) {
@@ -91,11 +105,9 @@ export function createOfflineAudioFFT(audioBuffer) {
 
     // 1. Copy windowed time-domain samples into bit-reversed FFT buffer
     for (let i = 0; i < FFT_SIZE; i++) {
-      const idx = startSample + i;
-      const raw = (idx >= 0 && idx < length) ? mono[idx] * gain : 0;
+      const raw = readSample(startSample + i) * gain;
       const clamped = raw > 1 ? 1 : raw < -1 ? -1 : raw;
 
-      // Populate 512-point time-domain ring buffer (latest 512 samples)
       if (i >= BIN_COUNT) {
         timeData[i - BIN_COUNT] = 0.5 + clamped * 0.5;
       }

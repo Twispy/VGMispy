@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.2.0 [Offline + GPU]',
+    title: 'VGM Vinyl Creator v1.2.1 [Offline + GPU]',
     autoHideMenuBar: true,
   });
 
@@ -39,13 +39,28 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
 
-  // Log any renderer crashes
+  // Log any renderer crashes and alert user instead of leaving a silent black screen
   mainWindow.webContents.on('render-process-gone', (event, details) => {
-    console.error('[Main] Renderer process gone:', details.reason, details.exitCode);
+    const msg = `[Main] Renderer process gone: reason=${details.reason} exitCode=${details.exitCode}`;
+    console.error(msg);
+    logExport(msg);
+    dialog.showErrorBox(
+      'VGM Vinyl Creator — Erreur de rendu',
+      `Le moteur d'affichage s'est arrêté (${details.reason}).\nLa fenêtre va être rechargée.\n\nConsulte export.log dans AppData\\Roaming\\vgm-vinyl-creator si le problème persiste.`
+    );
+    try { mainWindow.reload(); } catch (_) {}
   });
   mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
     console.error('[Main] Page failed to load:', errorCode, errorDescription);
   });
+}
+
+// ─── Export & crash log helper ───
+const EXPORT_LOG_FILE = path.join(app.getPath('userData'), 'export.log');
+function logExport(line) {
+  try {
+    fs.appendFileSync(EXPORT_LOG_FILE, `[${new Date().toISOString()}] ${line}\n`, 'utf-8');
+  } catch (_) {}
 }
 
 // ─── Auto-save / crash recovery ───
@@ -64,6 +79,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   try { fs.unlinkSync(SESSION_LOCK_FILE); } catch (e) {}
+  closeAllVideoReaders();
   if (offlineSession?.proc && !offlineSession.proc.killed) {
     try { offlineSession.proc.kill('SIGKILL'); } catch (e) {}
   }
@@ -332,6 +348,217 @@ ipcMain.handle('ffmpeg:convert', async (event, webmPath, mp4Path, quality = 'hig
   }
 });
 
+// ─── IPC: Offline Audio PCM decode via FFmpeg (zero renderer OfflineAudioContext / OOM) ───
+ipcMain.handle('offlineExport:decodeAudioPcm', async (event, opts) => {
+  try {
+    const { audioPath, startTime = 0, duration = 30 } = opts || {};
+    if (!audioPath) return { success: false, error: 'Missing audioPath' };
+    const ffmpegPath = getFfmpegPath();
+    const sampleRate = 22050;
+    const args = [
+      '-ss', String(Math.max(0, startTime)),
+      '-t', String(Math.max(0.1, duration)),
+      '-i', audioPath,
+      '-vn',
+      '-ac', '1',
+      '-ar', String(sampleRate),
+      '-f', 'f32le',
+      'pipe:1',
+    ];
+    logExport(`decodeAudioPcm start: ${path.basename(audioPath)} [${startTime}s, dur=${duration}s]`);
+    return await new Promise((resolve) => {
+      const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const chunks = [];
+      let stderr = '';
+      proc.stdout.on('data', (c) => chunks.push(c));
+      proc.stderr.on('data', (c) => { stderr = (stderr + c.toString()).slice(-1000); });
+      proc.on('error', (err) => resolve({ success: false, error: err.message }));
+      proc.on('close', (code) => {
+        if (code !== 0) {
+          logExport(`decodeAudioPcm error (${code}): ${stderr.trim()}`);
+          return resolve({ success: false, error: stderr.trim() || `Audio decode failed (${code})` });
+        }
+        const raw = Buffer.concat(chunks);
+        const count = Math.floor(raw.byteLength / 4);
+        const f32 = new Float32Array(raw.buffer, raw.byteOffset, count);
+        let peak = 0;
+        const int16 = new Int16Array(count);
+        for (let i = 0; i < count; i++) {
+          const s = f32[i];
+          const a = Math.abs(s);
+          if (a > peak) peak = a;
+          const c = s > 1 ? 1 : s < -1 ? -1 : s;
+          int16[i] = Math.round(c * 32767);
+        }
+        logExport(`decodeAudioPcm ok: ${count} samples, peak=${peak.toFixed(4)}`);
+        resolve({
+          success: true,
+          sampleRate,
+          peak,
+          durationSec: count / sampleRate,
+          pcmInt16: Buffer.from(int16.buffer, int16.byteOffset, int16.byteLength),
+        });
+      });
+    });
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+// ─── IPC: Probe audio duration via FFmpeg (for ElevenLabs TTS mp3) ───
+ipcMain.handle('offlineExport:probeDuration', async (event, filePath) => {
+  try {
+    const ffmpegPath = getFfmpegPath();
+    const sampleRate = 8000;
+    return await new Promise((resolve) => {
+      const proc = spawn(ffmpegPath, ['-i', filePath, '-vn', '-ac', '1', '-ar', String(sampleRate), '-f', 's16le', 'pipe:1'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      let totalBytes = 0;
+      proc.stdout.on('data', (c) => { totalBytes += c.length; });
+      proc.on('error', () => resolve({ success: false, duration: 0 }));
+      proc.on('close', () => resolve({ success: true, duration: (totalBytes / 2) / sampleRate }));
+    });
+  } catch (err) {
+    return { success: false, duration: 0 };
+  }
+});
+
+// ─── Sequential FFmpeg video frame readers (replaces slow/crashing <video> random seeking) ───
+const videoReaders = new Map();
+
+function spawnVideoReaderProcess(reader) {
+  const ffmpegPath = getFfmpegPath();
+  const { videoPath, trimStart, trimEnd, width, height, fps } = reader;
+  const args = ['-ss', String(Math.max(0, trimStart || 0))];
+  if (trimEnd && trimEnd > (trimStart || 0)) {
+    args.push('-t', String(trimEnd - (trimStart || 0)));
+  }
+  args.push(
+    '-i', videoPath,
+    '-an',
+    '-vf', `fps=${fps},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`,
+    '-f', 'rawvideo',
+    '-pix_fmt', 'rgba',
+    'pipe:1'
+  );
+
+  const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+  reader.proc = proc;
+  reader.partial = Buffer.alloc(0);
+
+  proc.stdout.on('data', (chunk) => {
+    if (reader.closed) return;
+    reader.partial = reader.partial.length ? Buffer.concat([reader.partial, chunk]) : chunk;
+    while (reader.partial.length >= reader.frameBytes) {
+      const frame = reader.partial.subarray(0, reader.frameBytes);
+      // Copy frame slice so reader.partial can be GC'd cleanly
+      const copy = Buffer.from(frame);
+      reader.partial = reader.partial.subarray(reader.frameBytes);
+      reader.framesProducedInLoop++;
+      if (reader.waiters.length > 0) {
+        const w = reader.waiters.shift();
+        w(copy);
+      } else {
+        reader.queue.push(copy);
+        if (reader.queue.length >= 8 && proc.stdout && !proc.stdout.isPaused()) {
+          proc.stdout.pause();
+        }
+      }
+    }
+  });
+
+  proc.on('close', () => {
+    if (reader.closed) return;
+    // Seamless loop: if this pass yielded at least 1 frame, restart at trimStart
+    if (reader.framesProducedInLoop > 0) {
+      reader.framesProducedInLoop = 0;
+      spawnVideoReaderProcess(reader);
+    } else {
+      // Video unreadable — resolve any pending waiters with null
+      reader.failed = true;
+      while (reader.waiters.length > 0) {
+        reader.waiters.shift()(null);
+      }
+    }
+  });
+
+  proc.on('error', () => {
+    reader.failed = true;
+    while (reader.waiters.length > 0) {
+      reader.waiters.shift()(null);
+    }
+  });
+}
+
+function closeAllVideoReaders() {
+  for (const [, reader] of videoReaders) {
+    reader.closed = true;
+    try { if (reader.proc && !reader.proc.killed) reader.proc.kill('SIGKILL'); } catch (_) {}
+    while (reader.waiters.length > 0) reader.waiters.shift()(null);
+    reader.queue = [];
+  }
+  videoReaders.clear();
+}
+
+ipcMain.handle('offlineExport:openVideo', async (event, opts) => {
+  try {
+    const { id, videoPath, trimStart = 0, trimEnd = 0, width = 480, height = 270, fps = 30 } = opts || {};
+    if (!id || !videoPath) return { success: false, error: 'Missing id or videoPath' };
+
+    if (videoReaders.has(id)) {
+      const old = videoReaders.get(id);
+      old.closed = true;
+      try { if (old.proc && !old.proc.killed) old.proc.kill('SIGKILL'); } catch (_) {}
+      videoReaders.delete(id);
+    }
+
+    const reader = {
+      id,
+      videoPath,
+      trimStart,
+      trimEnd,
+      width,
+      height,
+      fps,
+      frameBytes: width * height * 4,
+      queue: [],
+      waiters: [],
+      partial: Buffer.alloc(0),
+      framesProducedInLoop: 0,
+      closed: false,
+      failed: false,
+      proc: null,
+    };
+    videoReaders.set(id, reader);
+    spawnVideoReaderProcess(reader);
+    logExport(`openVideo [${id}]: ${path.basename(videoPath)} (${width}x${height} @ ${fps}fps)`);
+    return { success: true, width, height };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('offlineExport:readVideoFrame', async (event, id) => {
+  const reader = videoReaders.get(id);
+  if (!reader || reader.closed || reader.failed) return null;
+  if (reader.queue.length > 0) {
+    const frame = reader.queue.shift();
+    if (reader.queue.length < 4 && reader.proc?.stdout?.isPaused()) {
+      reader.proc.stdout.resume();
+    }
+    return frame;
+  }
+  return new Promise((resolve) => {
+    reader.waiters.push(resolve);
+  });
+});
+
+ipcMain.handle('offlineExport:closeVideos', async () => {
+  closeAllVideoReaders();
+  return { success: true };
+});
+
 // ─── IPC: Offline frame-by-frame streaming export directly to FFmpeg ───
 let offlineSession = null;
 
@@ -375,6 +602,7 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
 
     const args = [
       '-y',
+      '-thread_queue_size', '64',
       '-f', 'image2pipe',
       '-framerate', String(fps),
       '-c:v', 'mjpeg',
@@ -440,6 +668,7 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
     args.push(outputPath);
 
     console.log(`[OfflineExport] Spawning FFmpeg (${format}, ${quality}, ${encoder}):`, outputPath);
+    logExport(`offlineExport:start (${format}, ${quality}, ${encoder}) dur=${duration}s -> ${outputPath}`);
     const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'ignore', 'pipe'] });
 
     const session = {
@@ -522,18 +751,22 @@ ipcMain.handle('offlineExport:finish', async () => {
       session.proc.stdin.end();
     }
     const res = await session.finishedPromise;
+    closeAllVideoReaders();
     await cleanupTempFiles(session.tempFiles);
     offlineSession = null;
 
     if (session.cancelled) {
       try { await fsp.unlink(session.outputPath); } catch (e) {}
+      logExport('offlineExport:finish cancelled');
       return { success: false, error: 'Cancelled' };
     }
     if (res.code === 0) {
       console.log(`✅ [OfflineExport] Complete (${session.encoder}):`, session.outputPath);
+      logExport(`offlineExport:finish SUCCESS (${session.encoder}) -> ${session.outputPath}`);
       return { success: true, path: session.outputPath, encoderUsed: session.encoder };
     }
     try { await fsp.unlink(session.outputPath); } catch (e) {}
+    logExport(`offlineExport:finish FAILED code=${res.code}: ${res.error}`);
     return { success: false, error: res.error || `FFmpeg exited with code ${res.code}` };
   } catch (err) {
     await cleanupTempFiles(session.tempFiles);
@@ -543,6 +776,7 @@ ipcMain.handle('offlineExport:finish', async () => {
 });
 
 ipcMain.handle('offlineExport:cancel', async () => {
+  closeAllVideoReaders();
   const session = offlineSession;
   if (!session) return { success: true };
   session.cancelled = true;

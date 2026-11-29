@@ -884,7 +884,9 @@ export default function App() {
         audioDuration,
         normGain: normGainRef.current,
         bgVideo: bgVideoRef.current,
+        bgPath: bgPathRef.current,
         gameplayVideo: gameplayVideoRef.current,
+        gameplayPath: gameplayPathRef.current,
         ttsBlobUrl,
         outputPath: opts.outputPath || null,
       }, {
