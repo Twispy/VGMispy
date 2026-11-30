@@ -33,6 +33,7 @@ const cardBlock = {
   background: 'rgba(255,255,255,0.025)',
   border: '1px solid rgba(255,255,255,0.06)',
   display: 'flex', flexDirection: 'column', gap: 9,
+  flexShrink: 0,
 };
 
 const blockTitle = (accent) => ({
@@ -175,6 +176,7 @@ function SubAccordion({ title, defaultOpen = false, accentColor, badge, children
     <div style={{
       borderRadius: 10, border: '1px solid rgba(255,255,255,0.06)',
       background: 'rgba(255,255,255,0.02)', overflow: 'hidden',
+      flexShrink: 0,
     }}>
       <button
         type="button"
@@ -473,7 +475,7 @@ export default function ControlPanel({
               <span style={{
                 fontSize: 9, fontFamily: "'Space Mono', monospace", fontWeight: 700,
                 padding: '1px 5px', borderRadius: 4, background: `${accent}22`, color: accent,
-              }}>v1.4</span>
+              }}>v1.5</span>
             </div>
           </div>
 
@@ -565,7 +567,8 @@ export default function ControlPanel({
       {/* ══════════════════════════════════════ */}
       {/* ACTIVE TAB CONTENT (clean scrollable area) */}
       {/* ══════════════════════════════════════ */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', padding: '12px 14px 20px' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
 
         {/* ──────────────────────────────────── */}
         {/* TAB 1: PROJET (Médias + IGDB + Infos) */}
@@ -1732,6 +1735,7 @@ export default function ControlPanel({
             )}
           </SubAccordion>
         </>)}
+        </div>
       </div>
 
       {/* ══════════════════════════════════════ */}
