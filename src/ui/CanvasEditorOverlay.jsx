@@ -567,8 +567,8 @@ export default function CanvasEditorOverlay({
         </div>
       )}
 
-      {/* ── 5. AFTER-HOOK SUBTITLES ── */}
-      {config.showHookIntro && config.afterHookEnabled && (
+      {/* ── 5. DYNAMIC SUBTITLES (works with or without Hook Intro) ── */}
+      {config.afterHookEnabled && (
         <div
           onMouseEnter={() => setHoveredId('afterHook')}
           onMouseLeave={() => setHoveredId(h => h === 'afterHook' ? null : h)}

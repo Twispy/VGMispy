@@ -1751,16 +1751,16 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  // Dynamic CapCut-style text overlay AFTER the hook (4 styles + active word highlight & bounce)
+  // Dynamic CapCut-style text overlay (works with OR without Hook Intro!)
   function drawHookTextOverlay() {
-    if (!config.showHookIntro) return;
     if (!config.afterHookEnabled) return;
-    if (!isPlaying || hookStartTime === null) return;
+    if (!isPlaying || startTime === null) return;
 
-    const hookDuration = config.hookDuration || 5;
+    const useAfterHook = config.showHookIntro && (config.afterHookAutoStart !== false);
+    const subStart = useAfterHook ? (config.hookDuration || 5) : Math.max(0, config.afterHookStart ?? 0);
     const overlayDuration = config.afterHookDuration ?? 4;
-    const elapsed = time - hookStartTime;
-    const overlayElapsed = elapsed - hookDuration;
+    const elapsed = time - startTime;
+    const overlayElapsed = elapsed - subStart;
 
     if (overlayElapsed < 0 || overlayElapsed > overlayDuration) return;
 

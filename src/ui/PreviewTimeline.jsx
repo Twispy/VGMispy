@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import React, { useRef } from 'react';
 
 /**
  * PreviewTimeline — interactive timeline.
@@ -58,9 +58,23 @@ export default function PreviewTimeline({
   const hookHandle = makeDragHandle('hook', (relT, prev) => ({
     hookDuration: Math.max(1, Math.min(exportDur * 0.9, relT)),
   }));
+  const afterHookStartHandle = makeDragHandle('afterHookStart', (relT, prev) => {
+    const curStart = (prev.showHookIntro && prev.afterHookAutoStart !== false)
+      ? (prev.hookDuration || 5)
+      : (prev.afterHookStart ?? 0);
+    const curEnd = curStart + (prev.afterHookDuration || 4);
+    const nextStart = Math.max(0, Math.min(curEnd - 0.5, Math.round(relT * 10) / 10));
+    return {
+      afterHookAutoStart: false,
+      afterHookStart: nextStart,
+      afterHookDuration: Math.max(0.5, Math.round((curEnd - nextStart) * 10) / 10),
+    };
+  });
   const afterHookHandle = makeDragHandle('afterHook', (relT, prev) => {
-    const hookEnd = prev.hookDuration || 5;
-    return { afterHookDuration: Math.max(0.5, Math.min(exportDur - hookEnd, relT - hookEnd)) };
+    const subStart = (prev.showHookIntro && prev.afterHookAutoStart !== false)
+      ? (prev.hookDuration || 5)
+      : (prev.afterHookStart ?? 0);
+    return { afterHookDuration: Math.max(0.5, Math.min(exportDur - subStart, Math.round((relT - subStart) * 10) / 10)) };
   });
   const fadeOutHandle = makeDragHandle('fadeOut', (relT, prev) => ({
     exportFadeOut: Math.max(0, Math.min(exportDur * 0.5, exportDur - relT)),
@@ -69,6 +83,8 @@ export default function PreviewTimeline({
   // ── Segment definitions ──
   const fadeIn   = config.exportFadeIn   || 0;
   const hookDur  = config.hookDuration   || 5;
+  const subAuto  = config.showHookIntro && (config.afterHookAutoStart !== false);
+  const subStart = subAuto ? hookDur : Math.max(0, config.afterHookStart ?? 0);
   const afterDur = config.afterHookDuration || 4;
   const fadeOut  = config.exportFadeOut  || 0;
 
@@ -85,11 +101,12 @@ export default function PreviewTimeline({
     color: 'rgba(251,191,36,0.45)',
     handle: hookHandle, handleSide: 'right',
   });
-  if (config.showHookIntro && config.afterHookEnabled) segments.push({
-    id: 'afterHook', label: 'After hook',
-    start: hookDur, end: hookDur + afterDur,
+  if (config.afterHookEnabled) segments.push({
+    id: 'afterHook', label: 'Sous-titres',
+    start: subStart, end: Math.min(exportDur, subStart + afterDur),
     color: 'rgba(52,211,153,0.45)',
     handle: afterHookHandle, handleSide: 'right',
+    leftHandle: !subAuto ? afterHookStartHandle : null,
   });
   if (fadeOut > 0) segments.push({
     id: 'fadeOut', label: 'Fade out',
@@ -180,17 +197,30 @@ export default function PreviewTimeline({
         {segments.map(s => {
           const edgePct = s.handleSide === 'right' ? pct(s.end) : pct(s.start);
           return (
-            <div
-              key={s.id + '_handle'}
-              {...s.handle}
-              style={{
-                ...handleStyle,
-                left: `calc(${edgePct}% - 5px)`,
-              }}
-              title={`Drag to adjust ${s.label}`}
-            >
-              <div style={handleBarStyle} />
-            </div>
+            <React.Fragment key={s.id + '_handles'}>
+              {s.leftHandle && (
+                <div
+                  {...s.leftHandle}
+                  style={{
+                    ...handleStyle,
+                    left: `calc(${pct(s.start)}% - 5px)`,
+                  }}
+                  title={`Glisser pour déplacer le début (${s.label})`}
+                >
+                  <div style={handleBarStyle} />
+                </div>
+              )}
+              <div
+                {...s.handle}
+                style={{
+                  ...handleStyle,
+                  left: `calc(${edgePct}% - 5px)`,
+                }}
+                title={`Glisser pour ajuster ${s.label}`}
+              >
+                <div style={handleBarStyle} />
+              </div>
+            </React.Fragment>
           );
         })}
 

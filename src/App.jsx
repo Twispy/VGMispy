@@ -78,6 +78,8 @@ const DEFAULT_CONFIG = {
   hookOverlayOpacity: 0.85,
   afterHookEnabled: false,
   afterHookLines: [""],
+  afterHookAutoStart: true,        // when Hook Intro is ON: start right after hook; otherwise use afterHookStart
+  afterHookStart: 0.5,             // start time in seconds (relative to export start) when independent
   afterHookDuration: 4,
   afterHookPositionY: 0.78,
   afterHookFontSize: 44,

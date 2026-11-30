@@ -65,7 +65,7 @@ const TABS = [
   { id: 'projet',  icon: '📁', label: 'Projet'  },
   { id: 'style',   icon: '🎨', label: 'Style'   },
   { id: 'visuels', icon: '⚡', label: 'Visuels' },
-  { id: 'hook',    icon: '🎬', label: 'Hook'    },
+  { id: 'hook',    icon: '💬', label: 'Textes'  },
   { id: 'export',  icon: '⬇',  label: 'Export'  },
 ];
 
@@ -1286,23 +1286,46 @@ export default function ControlPanel({
             </div>
           )}
 
-          {config.showHookIntro && (
-            <div style={cardBlock}>
-              <div style={blockTitle(accent)}>Sous-titres / Anecdotes après le hook</div>
-              <Toggle accentColor={accent} label="Afficher des sous-titres" value={config.afterHookEnabled || false} onChange={v => set('afterHookEnabled', v)} />
-              {config.afterHookEnabled && (<>
-                <button onClick={onGenerateAnecdotes} disabled={anecdotesLoading} style={{
-                  padding: '7px 0', borderRadius: 7, cursor: anecdotesLoading ? 'wait' : 'pointer',
-                  border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 11, fontWeight: 700,
-                }}>{anecdotesLoading ? '⏳ Génération…' : '✨ Générer des anecdotes sur le jeu (IA)'}</button>
-                {anecdotesError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{anecdotesError}</div>}
+          {/* Independent CapCut subtitles — available with OR without Hook Intro */}
+          <div style={cardBlock}>
+            <div style={blockTitle(accent)}>Sous-titres dynamiques / Anecdotes</div>
+            <Toggle accentColor={accent} label="Activer les sous-titres" value={config.afterHookEnabled || false} onChange={v => set('afterHookEnabled', v)}
+              hint="Fonctionne avec ou sans Hook d’intro" />
+            {config.afterHookEnabled && (<>
+              <button onClick={onGenerateAnecdotes} disabled={anecdotesLoading} style={{
+                padding: '7px 0', borderRadius: 7, cursor: anecdotesLoading ? 'wait' : 'pointer',
+                border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 11, fontWeight: 700,
+              }}>{anecdotesLoading ? '⏳ Génération…' : '✨ Générer des anecdotes sur le jeu (IA)'}</button>
+              {anecdotesError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{anecdotesError}</div>}
 
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <Slider accentColor={accent} lbl="Durée totale" value={config.afterHookDuration ?? 4} min={1} max={30} step={0.5} suffix="s"
-                    onChange={e => set('afterHookDuration', parseFloat(e.target.value))} />
-                  <Slider accentColor={accent} lbl="Taille" value={config.afterHookFontSize ?? 44} min={20} max={90} step={2} suffix="px"
-                    onChange={e => set('afterHookFontSize', parseFloat(e.target.value))} />
-                </div>
+              {config.showHookIntro && (
+                <Toggle
+                  accentColor={accent}
+                  label="Démarrer juste après le hook"
+                  value={config.afterHookAutoStart !== false}
+                  onChange={v => set('afterHookAutoStart', v)}
+                />
+              )}
+
+              {(!config.showHookIntro || config.afterHookAutoStart === false) && (
+                <Slider
+                  accentColor={accent}
+                  lbl="Départ"
+                  value={config.afterHookStart ?? 0.5}
+                  min={0}
+                  max={Math.max(15, exportDurSec - 1)}
+                  step={0.5}
+                  suffix="s"
+                  onChange={e => set('afterHookStart', parseFloat(e.target.value))}
+                />
+              )}
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Slider accentColor={accent} lbl="Durée totale" value={config.afterHookDuration ?? 4} min={1} max={30} step={0.5} suffix="s"
+                  onChange={e => set('afterHookDuration', parseFloat(e.target.value))} />
+                <Slider accentColor={accent} lbl="Taille" value={config.afterHookFontSize ?? 44} min={20} max={90} step={2} suffix="px"
+                  onChange={e => set('afterHookFontSize', parseFloat(e.target.value))} />
+              </div>
 
                 {/* CapCut animation style */}
                 <div>
@@ -1389,13 +1412,12 @@ export default function ControlPanel({
                     </div>
                   );
                 })}
-                <button onClick={() => set('afterHookLines', [...(config.afterHookLines || ['']), ''])} style={{
-                  padding: '5px 0', borderRadius: 6, background: `${accent}12`,
-                  border: `1px dashed ${accent}45`, color: 'rgba(241,240,245,0.6)', fontSize: 10.5, cursor: 'pointer',
-                }}>+ Ajouter une ligne</button>
-              </>)}
-            </div>
-          )}
+              <button onClick={() => set('afterHookLines', [...(config.afterHookLines || ['']), ''])} style={{
+                padding: '5px 0', borderRadius: 6, background: `${accent}12`,
+                border: `1px dashed ${accent}45`, color: 'rgba(241,240,245,0.6)', fontSize: 10.5, cursor: 'pointer',
+              }}>+ Ajouter une ligne</button>
+            </>)}
+          </div>
         </>)}
 
         {/* ──────────────────────────────────── */}
