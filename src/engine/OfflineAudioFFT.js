@@ -7,9 +7,9 @@
 
 const FFT_SIZE = 1024;
 const BIN_COUNT = FFT_SIZE / 2; // 512
-const SMOOTHING = 0.65;         // matches AudioAnalyzer.js
-const MIN_DB = -100;
-const MAX_DB = -30;
+const SMOOTHING = 0.25;         // matches AudioAnalyzer.js (crisp transient attack)
+const MIN_DB = -85;
+const MAX_DB = -18;
 const INV_DB_RANGE = 1 / (MAX_DB - MIN_DB);
 
 // Precompute Blackman window (Web Audio AnalyserNode spec, alpha = 0.16)
@@ -88,11 +88,15 @@ export function createOfflineAudioFFT(source) {
   const imag = new Float32Array(FFT_SIZE);
   const prevMag = new Float32Array(BIN_COUNT);
   const freqData = new Float32Array(BIN_COUNT);
+  const binHz = sampleRate / FFT_SIZE;
+  freqData.binHz = binHz;
   const timeData = new Float32Array(BIN_COUNT);
   const bands = { bass: 0, mid: 0, treble: 0 };
 
-  const bassEnd = Math.floor(BIN_COUNT * 0.12);
-  const midEnd = Math.floor(BIN_COUNT * 0.45);
+  const bassStart = Math.max(1, Math.floor(30 / binHz));
+  const bassEnd = Math.max(bassStart + 1, Math.min(BIN_COUNT, Math.ceil(180 / binHz)));
+  const midEnd = Math.max(bassEnd + 1, Math.min(BIN_COUNT, Math.ceil(2500 / binHz)));
+  const trebleEnd = Math.max(midEnd + 1, Math.min(BIN_COUNT, Math.ceil(11000 / binHz)));
 
   /**
    * Sample frequency bands, normalized spectrum, and waveform at timestamp relative to PCM start.
@@ -151,14 +155,14 @@ export function createOfflineAudioFFT(source) {
       else if (norm > 1) norm = 1;
 
       freqData[k] = norm;
-      if (k < bassEnd) bass += norm;
-      else if (k < midEnd) mid += norm;
-      else treble += norm;
+      if (k >= bassStart && k < bassEnd) bass += norm;
+      else if (k >= bassEnd && k < midEnd) mid += norm;
+      else if (k >= midEnd && k < trebleEnd) treble += norm;
     }
 
-    bands.bass = Math.min(1, bass / bassEnd);
+    bands.bass = Math.min(1, bass / (bassEnd - bassStart));
     bands.mid = Math.min(1, mid / (midEnd - bassEnd));
-    bands.treble = Math.min(1, treble / (BIN_COUNT - midEnd));
+    bands.treble = Math.min(1, treble / (trebleEnd - midEnd));
 
     return { bands, freqData, timeData };
   }

@@ -1640,84 +1640,174 @@ export function createRenderer(canvas) {
   // CIRCULAR EQUALIZER
   // ══════════════════════════════════════════
 
-  // ── Peak dots state for bar EQ (persists between frames) ──
+  // ── Beat-realistic Circular EQ state (persists between frames, zero GC) ──
   const NUM_BARS_EQ = 120;
+  const HALF_BARS_EQ = NUM_BARS_EQ / 2;
   const peakDots = Array.from({ length: NUM_BARS_EQ }, () => ({ height: 0, vel: 0 }));
+  const eqRaw = new Float32Array(HALF_BARS_EQ);
+  const eqSpatial = new Float32Array(HALF_BARS_EQ);
+  const eqLevels = new Float32Array(HALF_BARS_EQ);
+  let eqBassEma = 0;
+  let eqKickPunch = 0;
+
+  /**
+   * Compute perceptually-accurate, beat-punchy logarithmic EQ bands (35 Hz – 8.5 kHz)
+   * with full-band peak integration, noise gate, exponential punch curve,
+   * sub-bass transient kick boost, spatial smoothing, and fast-attack / smooth-decay envelope.
+   */
+  function updateEqSpectrum() {
+    const frameScale = Math.min(Math.max(dt * 60, 0.25), 2.5);
+    const eqPunch = config.eqPunch ?? 1.0; // 0.5 (doux) .. 2.0 (ultra punchy)
+    const len = freqData.length;
+    const binHz = freqData.binHz || 21.533;
+    const fMin = 35;
+    const fMax = Math.min(8500, (len - 1) * binHz);
+    const logRatio = Math.log(Math.max(2, fMax / fMin));
+
+    // 1. Sub-bass transient / spectral-flux kick detector
+    const bassNow = bands.bass || 0;
+    const bassDelta = Math.max(0, bassNow - eqBassEma);
+    eqBassEma += (bassNow - eqBassEma) * Math.min(1, 0.11 * frameScale);
+    if (bassDelta > 0.025) {
+      const surge = Math.min(1, bassDelta * (3.6 * eqPunch));
+      if (surge > eqKickPunch) eqKickPunch = surge;
+    }
+    eqKickPunch *= Math.pow(0.84, frameScale);
+
+    // 2. Logarithmic band integration + noise gate + punch curve
+    const gate = 0.12 + (eqPunch - 1) * 0.04; // ~0.10..0.16
+    const invGate = 1 / Math.max(0.5, 1 - gate);
+    const exp = 1.45 + eqPunch * 0.75; // default 1.0 -> ^2.20
+    const gainBoost = 1.18 + eqPunch * 0.24;
+
+    for (let m = 0; m < HALF_BARS_EQ; m++) {
+      const f0 = fMin * Math.exp((m / HALF_BARS_EQ) * logRatio);
+      const f1 = fMin * Math.exp(((m + 1) / HALF_BARS_EQ) * logRatio);
+      let b0 = Math.max(1, Math.floor(f0 / binHz));
+      let b1 = Math.max(b0, Math.min(len - 1, Math.ceil(f1 / binHz)));
+
+      // Peak-weighted band energy so no kick/snare/melody note is skipped
+      let sum = 0;
+      let peak = 0;
+      const count = b1 - b0 + 1;
+      for (let b = b0; b <= b1; b++) {
+        const v = freqData[b] || 0;
+        sum += v;
+        if (v > peak) peak = v;
+      }
+      const rawBand = peak * 0.65 + (sum / count) * 0.35;
+
+      // Perceptual tilt compensation (+3 dB/oct so mids & hi-hats stay vivid)
+      const t = m / (HALF_BARS_EQ - 1);
+      const tilted = Math.min(1, rawBand * (0.86 + 0.38 * t));
+
+      // Noise-floor gate + exponential punch contrast
+      const gated = Math.max(0, (tilted - gate) * invGate);
+      let shaped = Math.min(1, Math.pow(gated, exp) * gainBoost);
+
+      // Sub-bass kick transient punch on low bands
+      if (m < 18 && eqKickPunch > 0.02) {
+        shaped = Math.min(1, shaped + eqKickPunch * 0.34 * (1 - m / 18));
+      }
+
+      eqRaw[m] = shaped;
+    }
+
+    // 3. Light 3-tap spatial smoothing [0.18, 0.64, 0.18] for organic continuity
+    for (let m = 0; m < HALF_BARS_EQ; m++) {
+      const prev = eqRaw[m > 0 ? m - 1 : 0];
+      const curr = eqRaw[m];
+      const next = eqRaw[m < HALF_BARS_EQ - 1 ? m + 1 : HALF_BARS_EQ - 1];
+      eqSpatial[m] = prev * 0.18 + curr * 0.64 + next * 0.18;
+    }
+
+    // 4. Asymmetric envelope: instant/crisp attack on beats, smooth exponential fall
+    const attackAlpha = Math.min(1, 0.82 * frameScale);
+    const decayFactor = Math.pow(0.84, frameScale);
+    for (let m = 0; m < HALF_BARS_EQ; m++) {
+      const target = eqSpatial[m];
+      if (target > eqLevels[m]) {
+        eqLevels[m] += (target - eqLevels[m]) * attackAlpha;
+      } else {
+        eqLevels[m] = Math.max(target, eqLevels[m] * decayFactor);
+      }
+    }
+  }
 
   function drawCircularEQ() {
     if (!config.showEqualizer) return;
     const style = config.equalizerStyle || 'bars';
+    updateEqSpectrum();
     if (style === 'oscilloscope') drawOscilloscopeRing();
+    else if (style === 'wave') drawCircularEQWave();
     else drawCircularEQBars();
   }
 
-  // ── Option C: circular bars with peak dots ──
+  // ── Style 1: Circular bars with beat punch & gravity peak dots ──
   function drawCircularEQBars() {
     const vinylR = config.vinylRadius || VINYL_RADIUS;
-    const innerR = vinylR + 8;
-    const maxBarH = 110;
-    const barWidth = 4;
+    const kickBounce = eqKickPunch * 14;
+    const innerR = vinylR + 8 + kickBounce;
+    const maxBarH = 128;
+    const barWidth = 4.2;
+    const frameScale = Math.min(Math.max(dt * 60, 0.25), 2.5);
 
     ctx.save();
     ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
-    ctx.rotate(rotation);
 
     for (let i = 0; i < NUM_BARS_EQ; i++) {
+      // Anchored upright (-PI/2 = top) with clean left/right mirror so beats read clearly
       const angle = (i / NUM_BARS_EQ) * Math.PI * 2 - Math.PI / 2;
-
-      // Mirror left/right for symmetry
-      const halfBars = NUM_BARS_EQ / 2;
-      const mirrorI = i < halfBars ? i : NUM_BARS_EQ - 1 - i;
-      const freqIndex = Math.floor((mirrorI / halfBars) * freqData.length * 0.6);
-      const rawValue = freqData[freqIndex] || 0;
-
-      // More aggressive power curve for stronger contrast
-      const value = Math.pow(rawValue, 0.6);
+      const mirrorI = i < HALF_BARS_EQ ? i : NUM_BARS_EQ - 1 - i;
+      const value = eqLevels[mirrorI] || 0;
       const barH = value * maxBarH;
 
       // Update peak dot with gravity (framerate-independent)
       const peak = peakDots[i];
-      const frameScale = Math.min(dt * 60, 2.5);
       if (barH > peak.height) {
         peak.height = barH;
         peak.vel = 0;
       } else {
-        peak.vel += 0.18 * frameScale;
+        peak.vel += 0.22 * frameScale;
         peak.height = Math.max(0, peak.height - peak.vel * frameScale);
       }
 
       if (barH < 2 && peak.height < 2) continue;
 
-      const x1 = Math.cos(angle) * innerR;
-      const y1 = Math.sin(angle) * innerR;
-      const x2 = Math.cos(angle) * (innerR + barH);
-      const y2 = Math.sin(angle) * (innerR + barH);
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const x1 = cosA * innerR;
+      const y1 = sinA * innerR;
+      const x2 = cosA * (innerR + barH);
+      const y2 = sinA * (innerR + barH);
 
       // Glow layer
       if (barH >= 2) {
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
-        ctx.strokeStyle = rgba(config.accentColor, 0.08 + value * 0.18);
-        ctx.lineWidth = barWidth + 8;
+        ctx.strokeStyle = rgba(config.accentColor, 0.08 + value * 0.26);
+        ctx.lineWidth = barWidth + 9;
         ctx.lineCap = 'round';
         ctx.stroke();
 
-        // Main bar
+        // Main bar (brighter white-hot tip pop on strong beats)
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
-        ctx.strokeStyle = rgba(config.accentColor, 0.7 + value * 0.3);
+        ctx.strokeStyle = value > 0.72
+          ? 'rgba(255,255,255,0.92)'
+          : rgba(config.accentColor, 0.72 + value * 0.28);
         ctx.lineWidth = barWidth;
         ctx.stroke();
       }
 
       // Peak dot
       if (peak.height > 3) {
-        const px = Math.cos(angle) * (innerR + peak.height);
-        const py = Math.sin(angle) * (innerR + peak.height);
+        const px = cosA * (innerR + peak.height);
+        const py = sinA * (innerR + peak.height);
         ctx.beginPath();
-        ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+        ctx.arc(px, py, 2.6, 0, Math.PI * 2);
         ctx.fillStyle = rgba(config.accentColor, 0.95);
         ctx.fill();
       }
@@ -1726,55 +1816,120 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  // ── Option A: oscilloscope waveform ring ──
+  // ── Style 2: Trap Nation / Monstercat smooth glowing bass wave ──
+  function drawCircularEQWave() {
+    const vinylR = config.vinylRadius || VINYL_RADIUS;
+    const kickBounce = eqKickPunch * 16;
+    const innerR = vinylR + 6 + kickBounce;
+    const maxWaveH = 135;
+    const N = NUM_BARS_EQ;
+
+    // Precompute smooth wave points around the circle
+    const pts = new Array(N);
+    for (let i = 0; i < N; i++) {
+      const angle = (i / N) * Math.PI * 2 - Math.PI / 2;
+      const mirrorI = i < HALF_BARS_EQ ? i : N - 1 - i;
+      const val = eqLevels[mirrorI] || 0;
+      const r = innerR + val * maxWaveH;
+      pts[i] = { x: Math.cos(angle) * r, y: Math.sin(angle) * r };
+    }
+
+    function traceSmoothLoop(scale = 1) {
+      ctx.beginPath();
+      for (let i = 0; i < N; i++) {
+        const p0 = pts[i];
+        const p1 = pts[(i + 1) % N];
+        const mx = (p0.x + p1.x) * 0.5 * scale;
+        const my = (p0.y + p1.y) * 0.5 * scale;
+        if (i === 0) {
+          const prev = pts[N - 1];
+          ctx.moveTo((prev.x + p0.x) * 0.5 * scale, (prev.y + p0.y) * 0.5 * scale);
+        }
+        ctx.quadraticCurveTo(p0.x * scale, p0.y * scale, mx, my);
+      }
+      ctx.closePath();
+    }
+
+    ctx.save();
+    ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+
+    // Outer translucent aura wave (cut around vinyl interior using evenodd ring)
+    ctx.save();
+    traceSmoothLoop(1.0);
+    ctx.arc(0, 0, Math.max(10, vinylR + 2), 0, Math.PI * 2, true);
+    const fillGrad = ctx.createRadialGradient(0, 0, vinylR, 0, 0, innerR + maxWaveH);
+    fillGrad.addColorStop(0, rgba(config.accentColor, 0.34 + eqKickPunch * 0.18));
+    fillGrad.addColorStop(0.55, rgba(config.accentColor, 0.16 + eqKickPunch * 0.10));
+    fillGrad.addColorStop(1, rgba(config.accentColor, 0.02));
+    ctx.fillStyle = fillGrad;
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    // Soft neon outer halo stroke
+    traceSmoothLoop(1.0);
+    ctx.strokeStyle = rgba(config.accentColor, 0.28 + eqKickPunch * 0.25);
+    ctx.lineWidth = 14 + eqKickPunch * 6;
+    ctx.stroke();
+
+    // Crisp luminous core wave line
+    traceSmoothLoop(1.0);
+    ctx.strokeStyle = rgba(config.accentColor, 0.92);
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // White inner highlight on beat surges
+    if (eqKickPunch > 0.08 || bands.bass > 0.35) {
+      traceSmoothLoop(1.0);
+      ctx.strokeStyle = `rgba(255,255,255,${Math.min(0.85, 0.25 + eqKickPunch * 0.65)})`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ── Style 3: Oscilloscope waveform ring (cleanly downsampled & kick-reactive) ──
   function drawOscilloscopeRing() {
     const vinylR = config.vinylRadius || VINYL_RADIUS;
     const cx = config.vinylX ?? CX;
     const cy = config.vinylY ?? CY_VINYL;
-    const innerR = vinylR + 14;
-    const maxOffset = 90;
-    const numPoints = timeDomainData.length;
+    const innerR = vinylR + 14 + eqKickPunch * 12;
+    const maxOffset = 95 * (0.75 + (config.eqPunch ?? 1.0) * 0.35);
+    const totalLen = timeDomainData.length;
+    const numPoints = Math.min(200, totalLen);
+    const step = totalLen / numPoints;
     const energy = bands.bass * 0.7 + bands.mid * 0.2 + bands.treble * 0.1;
 
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(rotation);
+
+    const traceOsc = () => {
+      ctx.beginPath();
+      for (let i = 0; i <= numPoints; i++) {
+        const idx = Math.floor((i % numPoints) * step);
+        const angle = (i / numPoints) * Math.PI * 2 - Math.PI / 2;
+        const sample = timeDomainData[idx] ?? 0.5;
+        const offset = (sample - 0.5) * 2 * maxOffset * (1 + energy * 0.55 + eqKickPunch * 0.5);
+        const r = innerR + offset;
+        const x = Math.cos(angle) * r;
+        const y = Math.sin(angle) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    };
 
     // Outer glow pass
-    ctx.beginPath();
-    for (let i = 0; i <= numPoints; i++) {
-      const idx = i % numPoints;
-      const angle = (i / numPoints) * Math.PI * 2 - Math.PI / 2;
-      const sample = timeDomainData[idx];
-      const offset = (sample - 0.5) * 2 * maxOffset * (1 + energy * 0.6);
-      const r = innerR + offset;
-      const x = Math.cos(angle) * r;
-      const y = Math.sin(angle) * r;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.strokeStyle = rgba(config.accentColor, 0.15 + energy * 0.1);
+    traceOsc();
+    ctx.strokeStyle = rgba(config.accentColor, 0.18 + energy * 0.16 + eqKickPunch * 0.15);
     ctx.lineWidth = 14;
     ctx.lineJoin = 'round';
     ctx.stroke();
 
     // Main line pass
-    ctx.beginPath();
-    for (let i = 0; i <= numPoints; i++) {
-      const idx = i % numPoints;
-      const angle = (i / numPoints) * Math.PI * 2 - Math.PI / 2;
-      const sample = timeDomainData[idx];
-      const offset = (sample - 0.5) * 2 * maxOffset * (1 + energy * 0.6);
-      const r = innerR + offset;
-      const x = Math.cos(angle) * r;
-      const y = Math.sin(angle) * r;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.strokeStyle = rgba(config.accentColor, 0.85 + energy * 0.15);
-    ctx.lineWidth = 2.5;
+    traceOsc();
+    ctx.strokeStyle = rgba(config.accentColor, 0.88 + energy * 0.12);
+    ctx.lineWidth = 2.8;
     ctx.lineJoin = 'round';
     ctx.stroke();
 
@@ -2709,6 +2864,11 @@ export function createRenderer(canvas) {
     beatSyncQueue = [];
     burstParticles = [];
     peakDots.forEach(p => { p.height = 0; p.vel = 0; });
+    eqRaw.fill(0);
+    eqSpatial.fill(0);
+    eqLevels.fill(0);
+    eqBassEma = 0;
+    eqKickPunch = 0;
     fadeMode = 'none';
     fadeAlpha = 0;
   }

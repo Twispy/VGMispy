@@ -62,6 +62,7 @@ const DEFAULT_CONFIG = {
   showGameplay: true,
   showScanlines: true,
   equalizerStyle: 'bars',
+  eqPunch: 1.0,
   beatEffects: true,
   beatSensitivity: 1.2,
   beatIntensity: 1.0,

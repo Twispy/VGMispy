@@ -34,12 +34,15 @@ export function createAudioAnalyzer() {
 
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
     analyzer = audioContext.createAnalyser();
-    analyzer.fftSize = 1024;
-    analyzer.smoothingTimeConstant = 0.65;
+    analyzer.fftSize = 2048;
+    analyzer.smoothingTimeConstant = 0.25;
+    analyzer.minDecibels = -85;
+    analyzer.maxDecibels = -18;
 
     const binCount = analyzer.frequencyBinCount;
     freqBytes = new Uint8Array(binCount);
     freqFloats = new Float32Array(binCount);
+    freqFloats.binHz = audioContext.sampleRate / analyzer.fftSize;
     timeBytes = new Uint8Array(binCount);
     timeFloats = new Float32Array(binCount);
 
@@ -165,22 +168,25 @@ export function createAudioAnalyzer() {
     analyzer.getByteTimeDomainData(timeBytes);
 
     const len = freqBytes.length;
-    const bassEnd = Math.floor(len * 0.12);
-    const midEnd = Math.floor(len * 0.45);
+    const binHz = freqFloats.binHz || 21.533;
+    const bassStart = Math.max(1, Math.floor(30 / binHz));
+    const bassEnd = Math.max(bassStart + 1, Math.min(len, Math.ceil(180 / binHz)));
+    const midEnd = Math.max(bassEnd + 1, Math.min(len, Math.ceil(2500 / binHz)));
+    const trebleEnd = Math.max(midEnd + 1, Math.min(len, Math.ceil(11000 / binHz)));
 
     let bass = 0, mid = 0, treble = 0;
     for (let i = 0; i < len; i++) {
       const b = freqBytes[i];
       freqFloats[i] = b / 255;
       timeFloats[i] = timeBytes[i] / 255;
-      if (i < bassEnd) bass += b;
-      else if (i < midEnd) mid += b;
-      else treble += b;
+      if (i >= bassStart && i < bassEnd) bass += b;
+      else if (i >= bassEnd && i < midEnd) mid += b;
+      else if (i >= midEnd && i < trebleEnd) treble += b;
     }
 
-    bandsOut.bass = Math.min(1, bass / (bassEnd * 255));
+    bandsOut.bass = Math.min(1, bass / ((bassEnd - bassStart) * 255));
     bandsOut.mid = Math.min(1, mid / ((midEnd - bassEnd) * 255));
-    bandsOut.treble = Math.min(1, treble / ((len - midEnd) * 255));
+    bandsOut.treble = Math.min(1, treble / ((trebleEnd - midEnd) * 255));
 
     return { bands: bandsOut, freqData: freqFloats, timeData: timeFloats };
   }

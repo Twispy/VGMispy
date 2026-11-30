@@ -1020,10 +1020,39 @@ export default function ControlPanel({
             <div style={blockTitle(accent)}>Effets audio-réactifs</div>
             <Toggle accentColor={accent} label="Égaliseur circulaire" value={config.showEqualizer} onChange={v => set('showEqualizer', v)} />
             {config.showEqualizer && (
-              <select value={config.equalizerStyle || 'bars'} onChange={e => set('equalizerStyle', e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
-                <option value="bars">Barres circulaires + peak dots</option>
-                <option value="oscilloscope">Anneau oscilloscope</option>
-              </select>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingLeft: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
+                  {[
+                    { k: 'bars', l: '📊 Barres' },
+                    { k: 'wave', l: '🌊 Onde Bass' },
+                    { k: 'oscilloscope', l: '〰️ Oscillo' },
+                  ].map(st => {
+                    const active = (config.equalizerStyle || 'bars') === st.k;
+                    return (
+                      <button
+                        key={st.k}
+                        type="button"
+                        onClick={() => set('equalizerStyle', st.k)}
+                        style={{
+                          padding: '6px 4px', borderRadius: 7, fontSize: 10.5, fontWeight: 600, cursor: 'pointer',
+                          border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
+                          background: active ? `${accent}20` : 'rgba(255,255,255,0.025)',
+                          color: active ? accent : 'rgba(241,240,245,0.68)',
+                        }}
+                      >
+                        {st.l}
+                      </button>
+                    );
+                  })}
+                </div>
+                <Slider
+                  accentColor={accent}
+                  lbl="Punch / Réactivité aux beats"
+                  value={Math.round((config.eqPunch ?? 1.0) * 100)}
+                  min={50} max={200} step={10} suffix="%"
+                  onChange={e => set('eqPunch', parseInt(e.target.value) / 100)}
+                />
+              </div>
             )}
             <Toggle accentColor={accent} label="Halo organique (Blob)" value={config.showBlob} onChange={v => set('showBlob', v)} />
             <Toggle accentColor={accent} label="Particules flottantes" value={config.showParticles} onChange={v => set('showParticles', v)} />
