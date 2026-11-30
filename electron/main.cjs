@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.4.0',
+    title: 'VGM Vinyl Creator v1.4.1',
     autoHideMenuBar: true,
   });
 
@@ -945,6 +945,44 @@ async function getIgdbToken(clientId, clientSecret) {
     req.end();
   });
 }
+
+// ─── IGDB: Fetch remote cover image as data URL (avoids canvas CORS taint for palette & export) ───
+ipcMain.handle('api:fetchImageDataUrl', async (event, imageUrl) => {
+  try {
+    if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+      return { success: false, error: 'Invalid URL' };
+    }
+    return await new Promise((resolve) => {
+      const req = https.get(imageUrl, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          https.get(res.headers.location, (r2) => {
+            const chunks = [];
+            r2.on('data', c => chunks.push(c));
+            r2.on('end', () => {
+              const mime = r2.headers['content-type'] || 'image/jpeg';
+              const b64 = Buffer.concat(chunks).toString('base64');
+              resolve({ success: true, dataUrl: `data:${mime};base64,${b64}` });
+            });
+          }).on('error', e => resolve({ success: false, error: e.message }));
+          return;
+        }
+        if (res.statusCode >= 400) {
+          return resolve({ success: false, error: `HTTP ${res.statusCode}` });
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const mime = res.headers['content-type'] || 'image/jpeg';
+          const b64 = Buffer.concat(chunks).toString('base64');
+          resolve({ success: true, dataUrl: `data:${mime};base64,${b64}` });
+        });
+      });
+      req.on('error', e => resolve({ success: false, error: e.message }));
+    });
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
 
 // ─── IGDB: Search games ───
 ipcMain.handle('api:searchGame', async (event, query, clientId, clientSecret) => {

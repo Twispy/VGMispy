@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // API proxy (runs in main process to avoid CORS)
   searchGame: (query, clientId, clientSecret) => ipcRenderer.invoke('api:searchGame', query, clientId, clientSecret),
+  fetchImageDataUrl: (imageUrl) => ipcRenderer.invoke('api:fetchImageDataUrl', imageUrl),
 
   // Thumbnail
   saveThumbnail: (arrayBuffer) => ipcRenderer.invoke('thumbnail:save', arrayBuffer),

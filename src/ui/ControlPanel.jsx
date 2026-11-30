@@ -367,6 +367,7 @@ export default function ControlPanel({
   config, onConfigChange,
   onLoadAudio, onLoadCover, onLoadBackground, onLoadGameplay, onLoadWatermark,
   onClearCover, onClearBackground, onClearGameplay, onClearWatermark,
+  coverSwatches, onExtractCoverPalette, onPickCoverSwatch,
   onExport, onCancelExport, onFindHighlight,
   isExporting, exportProgress, exportPhase, exportStartTime, exportStats, encoderInfo,
   audioName, coverName, bgName, gameplayName, watermarkName,
@@ -734,6 +735,59 @@ export default function ControlPanel({
 
           <div style={cardBlock}>
             <div style={blockTitle(accent)}>Palette & couleurs</div>
+
+            {/* Auto-palette from cover art */}
+            <div style={{
+              padding: 9, borderRadius: 8, background: `${accent}0d`,
+              border: `1px solid ${accent}30`, display: 'flex', flexDirection: 'column', gap: 7,
+            }}>
+              <button
+                type="button"
+                onClick={onExtractCoverPalette}
+                disabled={!coverName}
+                style={{
+                  width: '100%', padding: '7px 10px', borderRadius: 7,
+                  cursor: coverName ? 'pointer' : 'not-allowed', opacity: coverName ? 1 : 0.45,
+                  border: `1px solid ${accent}60`, background: `${accent}22`, color: accent,
+                  fontSize: 11.5, fontWeight: 700,
+                }}
+              >
+                🎨 Adapter les couleurs à la pochette
+              </button>
+              <Toggle
+                accentColor={accent}
+                label="Auto au changement de pochette"
+                value={config.autoPaletteFromCover || false}
+                onChange={v => set('autoPaletteFromCover', v)}
+              />
+              {coverSwatches && coverSwatches.length > 0 && (
+                <div>
+                  <div style={{ fontSize: 10, color: 'rgba(241,240,245,0.45)', marginBottom: 5 }}>
+                    Teintes extraites (cliquer pour choisir l’accent) :
+                  </div>
+                  <div style={{ display: 'flex', gap: 7, alignItems: 'center' }}>
+                    {coverSwatches.map((hex, i) => {
+                      const active = toHex6(config.accentColor) === hex.toLowerCase();
+                      return (
+                        <button
+                          key={i}
+                          type="button"
+                          title={`Utiliser ${hex}`}
+                          onClick={() => onPickCoverSwatch(hex)}
+                          style={{
+                            width: 26, height: 26, borderRadius: '50%', background: hex, cursor: 'pointer',
+                            border: active ? '2.5px solid #ffffff' : '1.5px solid rgba(255,255,255,0.28)',
+                            boxShadow: active ? `0 0 10px ${hex}` : '0 2px 6px rgba(0,0,0,0.4)',
+                            transition: 'transform 0.12s',
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
               {[
                 { lbl: 'Accent',  key: 'accentColor',     def: '#a78bfa' },

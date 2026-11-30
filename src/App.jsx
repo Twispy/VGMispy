@@ -13,6 +13,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { generateAnecdotes } from './engine/anecdoteGenerator';
 import { generateMetadata, formatMetadataText } from './engine/metadataGenerator';
 import { generateHooks } from './engine/hookGenerator';
+import { extractPaletteFromSrc, buildPaletteFromAccent } from './engine/paletteExtractor';
 
 // ── Turns an Anthropic SDK error into a short, user-facing French message ──
 function describeAnthropicError(e) {
@@ -69,6 +70,7 @@ const DEFAULT_CONFIG = {
   vignetteIntensity: 0.0,
   bgMode: 'file',
   bgColor: '#0d0d1a',
+  autoPaletteFromCover: false,
   showHookIntro: false,
   hookText: "You forgot this masterpiece...",
   hookTextFontSize: 42,
@@ -153,6 +155,7 @@ export default function App() {
   const [bgName, setBgName] = useState('');
   const [gameImageName, setGameImageName] = useState('');
   const [watermarkName, setWatermarkName] = useState('');
+  const [coverSwatches, setCoverSwatches] = useState([]);
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [pendingWarnings, setPendingWarnings] = useState(null); // { warnings, opts }
   const [toasts, setToasts] = useState([]);
@@ -204,6 +207,7 @@ export default function App() {
   const audioUrlRef = useRef(null);
   const coverUrlRef = useRef(null);
   const coverHttpUrlRef = useRef(null);
+  const coverSrcRef = useRef(null); // current CORS-safe src (blob URL or data URL) for palette extraction
   const bgUrlRef = useRef(null);
   const gameplayUrlRef = useRef(null);
   const watermarkUrlRef = useRef(null);
@@ -680,21 +684,66 @@ export default function App() {
     rendererRef.current?.setWatermark(null);
   }, []);
 
+  const applyCoverPalette = useCallback(async (src, { apply = true, silent = false } = {}) => {
+    const targetSrc = src || coverSrcRef.current;
+    if (!targetSrc) {
+      if (!silent) addToast('Charge d’abord une pochette pour extraire sa palette !', 'info');
+      return;
+    }
+    const pal = await extractPaletteFromSrc(targetSrc);
+    if (!pal) {
+      if (!silent) addToast('Impossible d’extraire des couleurs de cette image.', 'error');
+      return;
+    }
+    setCoverSwatches(pal.swatches || []);
+    if (apply) {
+      setConfig(prev => ({
+        ...prev,
+        accentColor: pal.accentColor,
+        secondaryColor: pal.secondaryColor,
+        cardBgColor: pal.cardBgColor,
+        cardBorderColor: pal.cardBorderColor,
+        fontColor: pal.fontColor,
+        _templateId: null,
+      }));
+      if (!silent) addToast('Palette adaptée aux couleurs de la pochette !', 'success');
+    }
+  }, [addToast]);
+
+  const handlePickCoverSwatch = useCallback((hex) => {
+    const other = coverSwatches.find(s => s !== hex) || null;
+    const pal = buildPaletteFromAccent(hex, other);
+    setConfig(prev => ({
+      ...prev,
+      accentColor: pal.accentColor,
+      secondaryColor: pal.secondaryColor,
+      cardBgColor: pal.cardBgColor,
+      cardBorderColor: pal.cardBorderColor,
+      fontColor: pal.fontColor,
+      _templateId: null,
+    }));
+  }, [coverSwatches]);
+
   const handleLoadCover = useCallback((file, explicitPath = null) => {
     if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
     const url = URL.createObjectURL(file);
     coverUrlRef.current = url;
+    coverSrcRef.current = url;
     coverHttpUrlRef.current = null;
     coverPathRef.current = explicitPath || file.path || null;
     setCoverName(file.name);
-    return rendererRef.current?.setCoverArt(url);
-  }, []);
+    const p = rendererRef.current?.setCoverArt(url);
+    applyCoverPalette(url, { apply: Boolean(configRef.current.autoPaletteFromCover), silent: true });
+    return p;
+  }, [applyCoverPalette]);
 
   const handleClearCover = useCallback(() => {
     if (coverUrlRef.current) { URL.revokeObjectURL(coverUrlRef.current); coverUrlRef.current = null; }
     coverPathRef.current = null;
     coverHttpUrlRef.current = null;
+    coverSrcRef.current = null;
     setCoverName('');
+    setCoverSwatches([]);
     rendererRef.current?.setCoverArt(null);
   }, []);
 
@@ -1180,7 +1229,10 @@ export default function App() {
           coverPathRef.current = null;
           coverHttpUrlRef.current = item.coverHttpUrl;
           setCoverName(item.coverName || 'IGDB Cover');
-          await rendererRef.current?.setCoverArt(item.coverHttpUrl);
+          const fetched = await window.electronAPI.fetchImageDataUrl?.(item.coverHttpUrl);
+          const safeSrc = fetched?.success && fetched.dataUrl ? fetched.dataUrl : item.coverHttpUrl;
+          coverSrcRef.current = safeSrc;
+          await rendererRef.current?.setCoverArt(safeSrc);
         } else {
           coverPathRef.current = null;
           coverHttpUrlRef.current = null;
@@ -1300,7 +1352,11 @@ export default function App() {
       coverPathRef.current = null;
       coverHttpUrlRef.current = mp.coverHttpUrl;
       setCoverName(proj.coverName || 'IGDB Cover');
-      await rendererRef.current?.setCoverArt(mp.coverHttpUrl);
+      const fetched = await window.electronAPI.fetchImageDataUrl?.(mp.coverHttpUrl);
+      const safeSrc = fetched?.success && fetched.dataUrl ? fetched.dataUrl : mp.coverHttpUrl;
+      coverSrcRef.current = safeSrc;
+      await rendererRef.current?.setCoverArt(safeSrc);
+      applyCoverPalette(safeSrc, { apply: false, silent: true });
     }
     if (mp.bgPath) {
       const res = await window.electronAPI.readFile(mp.bgPath);
@@ -1612,18 +1668,29 @@ export default function App() {
       gameStudio: game.studio || prev.gameStudio,
     }));
 
-    // Auto-load cover art from IGDB
+    // Auto-load cover art from IGDB via Electron proxy (CORS-safe for palette & export)
     if (game.coverUrl) {
       if (coverUrlRef.current) { URL.revokeObjectURL(coverUrlRef.current); coverUrlRef.current = null; }
       coverPathRef.current = null;
       coverHttpUrlRef.current = game.coverUrl;
-      rendererRef.current?.setCoverArt(game.coverUrl);
       setCoverName('IGDB: ' + game.name);
+
+      if (window.electronAPI?.fetchImageDataUrl) {
+        window.electronAPI.fetchImageDataUrl(game.coverUrl).then((res) => {
+          const safeSrc = res?.success && res.dataUrl ? res.dataUrl : game.coverUrl;
+          coverSrcRef.current = safeSrc;
+          rendererRef.current?.setCoverArt(safeSrc);
+          applyCoverPalette(safeSrc, { apply: Boolean(configRef.current.autoPaletteFromCover), silent: true });
+        });
+      } else {
+        coverSrcRef.current = game.coverUrl;
+        rendererRef.current?.setCoverArt(game.coverUrl);
+      }
     }
 
     setGameSearchResults(null);
     console.log('Game selected:', game.name, game.year, game.studio);
-  }, []);
+  }, [applyCoverPalette]);
 
 
   // ══════════════════════════════════════════
@@ -2254,6 +2321,9 @@ export default function App() {
         onClearBackground={handleClearBackground}
         onClearGameplay={handleClearGameplay}
         onClearWatermark={handleClearWatermark}
+        coverSwatches={coverSwatches}
+        onExtractCoverPalette={() => applyCoverPalette(null, { apply: true, silent: false })}
+        onPickCoverSwatch={handlePickCoverSwatch}
         onExport={handleExport}
         onCancelExport={handleCancelExport}
         onFindHighlight={handleFindHighlight}
