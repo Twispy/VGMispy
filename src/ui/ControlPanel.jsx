@@ -299,6 +299,8 @@ function useTTSVoices() {
 
 const SHORTCUTS = [
   ['Espace',      'Play / Pause'],
+  ['E',           'Mode édition canvas'],
+  ['Shift+←↑→↓',  'Déplacer sélection'],
   ['R',           'Reset au début'],
   ['L',           'Boucle on/off'],
   ['←',           '-5 secondes'],
@@ -396,7 +398,7 @@ export default function ControlPanel({
           <div>
             <div style={{ fontSize: 18, fontWeight: 800, letterSpacing: '-0.03em' }}>🎵 VGM Vinyl Creator</div>
             <div style={{ fontSize: 10, color: 'rgba(241,240,245,0.25)', marginTop: 2, fontFamily: "'Space Mono',monospace" }}>
-              v1.2.1 • Offline + GPU • 1080×1920
+              v1.3.0 • Offline + GPU • 1080×1920
             </div>
           </div>
           <button

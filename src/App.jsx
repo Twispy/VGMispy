@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import ControlPanel from './ui/ControlPanel';
 import PreviewTimeline from './ui/PreviewTimeline';
+import CanvasEditorOverlay from './ui/CanvasEditorOverlay';
 import { createRenderer } from './engine/CanvasRenderer';
 import { createAudioAnalyzer } from './engine/AudioAnalyzer';
 import { createExporter } from './engine/VideoExporter';
@@ -159,6 +160,7 @@ export default function App() {
   const [loopPreview, setLoopPreview] = useState(false);
   const loopPreviewRef = useRef(false);
   const [safeZoneMode, setSafeZoneMode] = useState(null); // null | 'tiktok' | 'shorts'
+  const [canvasEditMode, setCanvasEditMode] = useState(true);
   const [canvasDisplaySize, setCanvasDisplaySize] = useState({ w: 0, h: 0 });
   const hookVoiceRef = useRef(null);       // HTMLAudioElement for ElevenLabs hook audio
   const hookVoiceCacheRef = useRef(null);  // { key, url } – avoid regenerating same audio
@@ -1516,17 +1518,22 @@ export default function App() {
           rendererRef.current?.resetHookIntro();
         }
       }
+      // E = toggle direct canvas edit overlay
+      if (e.code === 'KeyE' && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setCanvasEditMode(v => !v);
+      }
       // L = toggle loop
       if (e.code === 'KeyL' && !e.ctrlKey) {
         e.preventDefault();
         setLoopPreview(v => !v);
       }
-      // ← → = seek ±5s
-      if (e.code === 'ArrowLeft' && !e.ctrlKey) {
+      // ← → = seek ±5s (skip when Shift is held so Shift+Arrows nudges selected canvas element)
+      if (e.code === 'ArrowLeft' && !e.ctrlKey && !e.shiftKey) {
         e.preventDefault();
         if (audioRef.current) audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 5);
       }
-      if (e.code === 'ArrowRight' && !e.ctrlKey) {
+      if (e.code === 'ArrowRight' && !e.ctrlKey && !e.shiftKey) {
         e.preventDefault();
         if (audioRef.current) audioRef.current.currentTime = Math.min(audioRef.current.duration || 0, audioRef.current.currentTime + 5);
       }
@@ -1659,12 +1666,23 @@ export default function App() {
           position: 'relative',
         }}
       >
-        {/* ── Safe Zone buttons ── */}
+        {/* ── Safe Zone + Direct Edit buttons ── */}
         <div style={{
           position: 'absolute', top: 16, left: '50%',
           transform: 'translateX(calc(-50% - 160px))',
           zIndex: 60, display: 'flex', gap: 6,
         }}>
+          <button
+            onClick={() => setCanvasEditMode(v => !v)}
+            title="Activer/désactiver le glisser-déposer direct sur le canvas (touche E)"
+            style={{
+              padding: '4px 12px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
+              fontFamily: "'Space Mono', monospace",
+              background: canvasEditMode ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.06)',
+              border: `1px solid ${canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.15)'}`,
+              color: canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.35)',
+            }}
+          >✋ Éditer</button>
           {[{ id: 'tiktok', label: '🎵 TikTok' }, { id: 'shorts', label: '▶ Shorts' }].map(({ id, label }) => {
             const active = safeZoneMode === id;
             return (
@@ -1678,6 +1696,16 @@ export default function App() {
             );
           })}
         </div>
+
+        {/* ── Direct Canvas Manipulation Overlay (preview only, never exported) ── */}
+        <CanvasEditorOverlay
+          config={config}
+          onConfigChange={setConfig}
+          canvasDisplaySize={canvasDisplaySize}
+          hasGameplay={Boolean(gameplayName)}
+          enabled={canvasEditMode}
+          isExporting={isExporting}
+        />
 
         {/* ── Safe Zone overlay (preview only, never exported) ── */}
         {safeZoneMode && canvasDisplaySize.w > 0 && (() => {
