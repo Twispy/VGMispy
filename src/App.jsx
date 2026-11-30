@@ -63,6 +63,8 @@ const DEFAULT_CONFIG = {
   showScanlines: true,
   equalizerStyle: 'bars',
   eqPunch: 1.0,
+  eqRotate: true,
+  rotateCover: false,
   beatEffects: true,
   beatSensitivity: 1.2,
   beatIntensity: 1.0,

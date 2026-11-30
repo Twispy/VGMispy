@@ -617,9 +617,9 @@ export function createRenderer(canvas) {
         ctx.stroke();
       }
 
-      // Rotating silkscreened cover art
+      // Silkscreened cover art (stays upright by default unless config.rotateCover is true)
       ctx.save();
-      ctx.rotate(rotation);
+      if (config.rotateCover) ctx.rotate(rotation);
       ctx.beginPath();
       ctx.arc(0, 0, artOuterR, 0, Math.PI * 2);
       ctx.arc(0, 0, artInnerR, 0, Math.PI * 2, true);
@@ -636,7 +636,7 @@ export function createRenderer(canvas) {
         ctx.fillRect(-artOuterR, -artOuterR, artOuterR * 2, artOuterR * 2);
 
         ctx.save();
-        ctx.rotate(-rotation);
+        if (config.rotateCover) ctx.rotate(-rotation);
         ctx.fillStyle = isPS1 ? 'rgba(255,255,255,0.65)' : 'rgba(15,20,35,0.55)';
         ctx.font = `800 ${Math.round(r * 0.085)}px 'Outfit', sans-serif`;
         ctx.textAlign = 'center';
@@ -655,8 +655,8 @@ export function createRenderer(canvas) {
       ctx.stroke();
       ctx.restore();
 
-      // Prismatic holographic rainbow diffraction wedges (shimmer with spin + audio)
-      const prismAngle = Math.sin(rotation * 1.1) * 0.48 - 0.65;
+      // Prismatic holographic rainbow diffraction wedges (continuously spin with disc!)
+      const prismAngle = rotation * 0.9 - 0.65;
       const holoBoost = 1 + bass * 0.45 + mid * 0.2;
       const rainbowColors = isPS1
         ? [
@@ -761,11 +761,12 @@ export function createRenderer(canvas) {
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // Full-disc artwork
+      // Full-disc artwork (stays upright by default unless config.rotateCover is true)
       ctx.save();
       ctx.beginPath();
       ctx.arc(0, 0, artR, 0, Math.PI * 2);
       ctx.clip();
+      if (!config.rotateCover) ctx.rotate(-rotation);
       if (coverImg) {
         drawCoverInCircle(artR, artR / Math.max(labelR, 1));
       } else {
@@ -776,7 +777,7 @@ export function createRenderer(canvas) {
         ctx.fillStyle = picGrad;
         ctx.fillRect(-artR, -artR, artR * 2, artR * 2);
         ctx.save();
-        ctx.rotate(-rotation);
+        if (config.rotateCover) ctx.rotate(-rotation);
         ctx.fillStyle = 'rgba(255,255,255,0.55)';
         ctx.font = `bold ${Math.round(r * 0.13)}px 'Outfit', sans-serif`;
         ctx.textAlign = 'center';
@@ -799,6 +800,21 @@ export function createRenderer(canvas) {
           : `rgba(255,255,255,${0.06 + mid * 0.14 * wave})`;
         ctx.lineWidth = 0.85;
         ctx.stroke();
+      }
+
+      // Rotating curved groove glints so spinning motion is unmistakably visible
+      for (let g = 0; g < 2; g++) {
+        const baseA = g * Math.PI + 0.35;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, artR, baseA, baseA + 0.42);
+        ctx.closePath();
+        const wg = ctx.createRadialGradient(0, 0, r * 0.22, 0, 0, artR);
+        wg.addColorStop(0, 'rgba(255,255,255,0)');
+        wg.addColorStop(0.5, `rgba(255,255,255,${0.09 + mid * 0.06})`);
+        wg.addColorStop(1, 'rgba(255,255,255,0.02)');
+        ctx.fillStyle = wg;
+        ctx.fill();
       }
 
       // Inner press ring
@@ -877,13 +893,39 @@ export function createRenderer(canvas) {
         const wave = Math.sin(t * 15 + rotation * 2.5) * 0.5 + 0.5;
         const intensity = isColored
           ? 0.05 + mid * 0.14 * wave
-          : 0.02 + mid * 0.12 * wave;
+          : 0.025 + mid * 0.12 * wave;
 
         ctx.beginPath();
         ctx.arc(0, 0, gr, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(255,255,255,${intensity})`;
-        ctx.lineWidth = isColored ? 0.75 : 0.6;
+        ctx.lineWidth = isColored ? 0.75 : 0.65;
         ctx.stroke();
+      }
+
+      // ── Rotating anisotropic groove reflections (makes vinyl spin clearly visible even with upright cover) ──
+      for (let g = 0; g < 2; g++) {
+        const baseA = g * Math.PI + 0.25;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, r - 2, baseA, baseA + 0.48);
+        ctx.closePath();
+        const spinGlint = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        spinGlint.addColorStop(0, 'rgba(255,255,255,0)');
+        spinGlint.addColorStop(0.45, `rgba(255,255,255,${isColored ? 0.11 : 0.075 + mid * 0.05})`);
+        spinGlint.addColorStop(0.85, `rgba(255,255,255,${isColored ? 0.06 : 0.04})`);
+        spinGlint.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = spinGlint;
+        ctx.fill();
+
+        // Fine curved highlight arcs on select grooves that spin with the vinyl
+        for (let k = 0; k < 5; k++) {
+          const arcR = labelR + (r - labelR - 14) * (0.14 + k * 0.19);
+          ctx.beginPath();
+          ctx.arc(0, 0, arcR, baseA + 0.06 + k * 0.03, baseA + 0.36 + k * 0.02);
+          ctx.strokeStyle = `rgba(255,255,255,${isColored ? 0.22 : 0.14 + mid * 0.08})`;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
       }
 
       // ── Shine reflection (stays fixed) ──
@@ -901,12 +943,13 @@ export function createRenderer(canvas) {
       ctx.fill();
       ctx.restore();
 
-      // ── Label ──
+      // ── Label (center cover stays upright by default unless config.rotateCover is true) ──
       ctx.beginPath();
       ctx.arc(0, 0, labelR, 0, Math.PI * 2);
       if (coverImg) {
         ctx.save();
         ctx.clip();
+        if (!config.rotateCover) ctx.rotate(-rotation);
         drawCoverInCircle(labelR, 1);
         ctx.restore();
 
@@ -1754,9 +1797,9 @@ export function createRenderer(canvas) {
 
     ctx.save();
     ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    if (config.eqRotate !== false) ctx.rotate(rotation);
 
     for (let i = 0; i < NUM_BARS_EQ; i++) {
-      // Anchored upright (-PI/2 = top) with clean left/right mirror so beats read clearly
       const angle = (i / NUM_BARS_EQ) * Math.PI * 2 - Math.PI / 2;
       const mirrorI = i < HALF_BARS_EQ ? i : NUM_BARS_EQ - 1 - i;
       const value = eqLevels[mirrorI] || 0;
@@ -1852,6 +1895,7 @@ export function createRenderer(canvas) {
 
     ctx.save();
     ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    if (config.eqRotate !== false) ctx.rotate(rotation);
 
     // Outer translucent aura wave (cut around vinyl interior using evenodd ring)
     ctx.save();
@@ -1902,6 +1946,7 @@ export function createRenderer(canvas) {
 
     ctx.save();
     ctx.translate(cx, cy);
+    if (config.eqRotate !== false) ctx.rotate(rotation);
 
     const traceOsc = () => {
       ctx.beginPath();

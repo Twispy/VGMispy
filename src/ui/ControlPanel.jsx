@@ -1052,6 +1052,12 @@ export default function ControlPanel({
                   min={50} max={200} step={10} suffix="%"
                   onChange={e => set('eqPunch', parseInt(e.target.value) / 100)}
                 />
+                <Toggle
+                  accentColor={accent}
+                  label="Faire tourner l’égaliseur avec le disque"
+                  value={config.eqRotate !== false}
+                  onChange={v => set('eqRotate', v)}
+                />
               </div>
             )}
             <Toggle accentColor={accent} label="Halo organique (Blob)" value={config.showBlob} onChange={v => set('showBlob', v)} />
@@ -1092,6 +1098,7 @@ export default function ControlPanel({
             )}
             <Slider accentColor={accent} lbl="Vitesse de rotation du vinyle" value={Math.round((config.vinylSpeed ?? 1) * 100)} min={0} max={300} step={10} suffix="%"
               onChange={e => set('vinylSpeed', parseInt(e.target.value) / 100)} />
+            <Toggle accentColor={accent} label="Tourner aussi la pochette au centre" value={config.rotateCover || false} onChange={v => set('rotateCover', v)} />
           </div>
 
           {/* Timed effects with "Current time" quick-fill */}
