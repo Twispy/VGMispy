@@ -490,6 +490,40 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
+  function drawCoverInCircle(radius, scaleRatio = 1) {
+    const coverZoom = config.coverZoom ?? 1;
+    const coverPanX = (config.coverPanX ?? 0) * scaleRatio;
+    const coverPanY = (config.coverPanY ?? 0) * scaleRatio;
+    const drawSize = radius * 2 * coverZoom;
+    const drawX = -drawSize / 2 + coverPanX;
+    const drawY = -drawSize / 2 + coverPanY;
+    drawImageCover(ctx, coverImg, drawX, drawY, drawSize, drawSize);
+  }
+
+  function drawDefaultLabel(labelR, subtitle = 'VINYL') {
+    const labelGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, labelR);
+    labelGrad.addColorStop(0, rgba(config.accentColor, 0.3));
+    labelGrad.addColorStop(0.6, rgba(config.accentColor, 0.15));
+    labelGrad.addColorStop(1, rgba(config.accentColor, 0.08));
+    ctx.fillStyle = labelGrad;
+    ctx.fill();
+    ctx.strokeStyle = rgba(config.accentColor, 0.2);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.save();
+    ctx.rotate(-rotation);
+    ctx.fillStyle = 'rgba(255,255,255,0.48)';
+    ctx.font = `bold ${labelR * 0.25}px 'Outfit', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('VGM', 0, -labelR * 0.12);
+    ctx.font = `${labelR * 0.15}px 'Outfit', sans-serif`;
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    ctx.fillText(subtitle, 0, labelR * 0.16);
+    ctx.restore();
+  }
+
   function drawVinyl() {
     const { bass, mid } = bands;
 
@@ -504,118 +538,387 @@ export function createRenderer(canvas) {
     const vinylX = config.vinylX ?? CX;
     const vinylY = config.vinylY ?? CY_VINYL;
     const labelRatio = config.labelRatio ?? LABEL_RATIO;
+    const discStyle = config.discStyle || 'vinyl';
 
     // Intro scale
     const introScale = easeOutBack(Math.min(introProgress / 0.8, 1));
     const vinylScale = introScale;
     const r = vinylR;
     const labelR = r * labelRatio;
+    const discAccent = (discStyle === 'vinyl-colored' && config.discColor)
+      ? config.discColor
+      : config.accentColor;
 
     ctx.save();
     ctx.translate(vinylX, vinylY);
     ctx.scale(vinylScale, vinylScale);
-    ctx.rotate(rotation);
 
-    // ── Outer glow (audio reactive) ──
+    // ── Outer glow (audio reactive, drawn before rotation) ──
     if (bass > 0.1) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(0, 0, r + 4, 0, Math.PI * 2);
-      ctx.strokeStyle = rgba(config.accentColor, bass * 0.35);
+      ctx.strokeStyle = rgba(discAccent, bass * 0.35);
       ctx.lineWidth = 4 + bass * 10;
-      ctx.shadowColor = config.accentColor;
+      ctx.shadowColor = discAccent;
       ctx.shadowBlur = 30 + bass * 40;
       ctx.stroke();
       ctx.shadowBlur = 0;
       ctx.restore();
     }
 
-    // ── Vinyl disc ──
-    ctx.beginPath();
-    ctx.arc(0, 0, r, 0, Math.PI * 2);
-    const discGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
-    discGrad.addColorStop(0, '#1a1a1a');
-    discGrad.addColorStop(0.2, '#0f0f0f');
-    discGrad.addColorStop(0.5, '#111111');
-    discGrad.addColorStop(0.8, '#0d0d0d');
-    discGrad.addColorStop(1, '#0a0a0a');
-    ctx.fillStyle = discGrad;
-    ctx.fill();
+    // ═══════════════════════════════════════════════════
+    // STYLE 4 & 5: OPTICAL DISCS — CD HOLOGRAPHIQUE / PS1 NOIR
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'cd' || discStyle === 'cd-ps1') {
+      const isPS1 = discStyle === 'cd-ps1';
+      const holeR = r * 0.145;
+      const innerClampR = r * 0.31;
+      const artOuterR = isPS1
+        ? Math.max(innerClampR + 24, Math.min(r * 0.86, r * (0.48 + labelRatio * 0.45)))
+        : r * 0.93;
+      const artInnerR = isPS1 ? innerClampR * 1.04 : r * 0.35;
 
-    // ── Grooves ──
-    for (let i = 0; i < GROOVE_COUNT; i++) {
-      const t = i / GROOVE_COUNT;
-      const gr = labelR + (r - labelR - 8) * t;
-      const wave = Math.sin(t * 15 + rotation * 2.5) * 0.5 + 0.5;
-      const intensity = 0.02 + mid * 0.12 * wave;
+      // Clip to optical disc ring so real background shows through the center hole
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2, true);
+      ctx.clip('evenodd');
+
+      // Base surface (silver chrome for CD, glossy jet-black polycarbonate for PS1)
+      const baseGrad = ctx.createRadialGradient(0, 0, innerClampR, 0, 0, r);
+      if (isPS1) {
+        baseGrad.addColorStop(0, '#14141d');
+        baseGrad.addColorStop(0.45, '#0b0b12');
+        baseGrad.addColorStop(0.82, '#13131c');
+        baseGrad.addColorStop(1, '#07070c');
+      } else {
+        baseGrad.addColorStop(0, '#c6cfdd');
+        baseGrad.addColorStop(0.45, '#edf2fa');
+        baseGrad.addColorStop(0.82, '#b4c0d4');
+        baseGrad.addColorStop(1, '#dde4f0');
+      }
+      ctx.fillStyle = baseGrad;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // Subtle concentric optical data tracks
+      const trackCount = 26;
+      for (let i = 0; i < trackCount; i++) {
+        const t = i / trackCount;
+        const tr = innerClampR + (r - innerClampR - 6) * t;
+        const wave = Math.sin(t * 16 + rotation * 2.2) * 0.5 + 0.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, tr, 0, Math.PI * 2);
+        ctx.strokeStyle = isPS1
+          ? `rgba(140,170,255,${0.03 + mid * 0.08 * wave})`
+          : `rgba(255,255,255,${0.07 + mid * 0.10 * wave})`;
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+
+      // Rotating silkscreened cover art
+      ctx.save();
+      ctx.rotate(rotation);
+      ctx.beginPath();
+      ctx.arc(0, 0, artOuterR, 0, Math.PI * 2);
+      ctx.arc(0, 0, artInnerR, 0, Math.PI * 2, true);
+      ctx.clip('evenodd');
+      if (coverImg) {
+        ctx.globalAlpha = isPS1 ? 0.86 : 0.76;
+        drawCoverInCircle(artOuterR, artOuterR / Math.max(labelR, 1));
+        ctx.globalAlpha = 1;
+      } else {
+        const fallbackGrad = ctx.createRadialGradient(0, 0, artInnerR, 0, 0, artOuterR);
+        fallbackGrad.addColorStop(0, rgba(config.accentColor, isPS1 ? 0.35 : 0.42));
+        fallbackGrad.addColorStop(1, rgba(config.accentColor, isPS1 ? 0.1 : 0.16));
+        ctx.fillStyle = fallbackGrad;
+        ctx.fillRect(-artOuterR, -artOuterR, artOuterR * 2, artOuterR * 2);
+
+        ctx.save();
+        ctx.rotate(-rotation);
+        ctx.fillStyle = isPS1 ? 'rgba(255,255,255,0.65)' : 'rgba(15,20,35,0.55)';
+        ctx.font = `800 ${Math.round(r * 0.085)}px 'Outfit', sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isPS1 ? 'PLAYSTATION DISC' : 'COMPACT DISC', 0, -r * 0.56);
+        ctx.font = `600 ${Math.round(r * 0.055)}px 'Space Mono', monospace`;
+        ctx.fillText('DIGITAL AUDIO • VGM', 0, r * 0.58);
+        ctx.restore();
+      }
+
+      // Printed art rim border
+      ctx.beginPath();
+      ctx.arc(0, 0, artOuterR - 2, 0, Math.PI * 2);
+      ctx.strokeStyle = isPS1 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.42)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+
+      // Prismatic holographic rainbow diffraction wedges (shimmer with spin + audio)
+      const prismAngle = Math.sin(rotation * 1.1) * 0.48 - 0.65;
+      const holoBoost = 1 + bass * 0.45 + mid * 0.2;
+      const rainbowColors = isPS1
+        ? [
+            `rgba(120, 70, 255, ${Math.min(0.55, 0.30 * holoBoost)})`,
+            `rgba(56, 189, 248, ${Math.min(0.55, 0.32 * holoBoost)})`,
+            `rgba(52, 211, 153, ${Math.min(0.45, 0.22 * holoBoost)})`,
+            `rgba(244, 63, 140, ${Math.min(0.50, 0.26 * holoBoost)})`,
+            `rgba(167, 139, 250, ${Math.min(0.52, 0.28 * holoBoost)})`,
+          ]
+        : [
+            `rgba(255, 70, 145, ${Math.min(0.58, 0.36 * holoBoost)})`,
+            `rgba(255, 215, 65, ${Math.min(0.54, 0.32 * holoBoost)})`,
+            `rgba(70, 255, 175, ${Math.min(0.56, 0.34 * holoBoost)})`,
+            `rgba(70, 195, 255, ${Math.min(0.60, 0.38 * holoBoost)})`,
+            `rgba(180, 105, 255, ${Math.min(0.56, 0.35 * holoBoost)})`,
+          ];
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let side = 0; side < 2; side++) {
+        const baseA = prismAngle + side * Math.PI;
+        for (let idx = 0; idx < rainbowColors.length; idx++) {
+          const a0 = baseA + (idx - 2.5) * 0.145;
+          const a1 = a0 + 0.17;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, r * 1.05, a0, a1);
+          ctx.closePath();
+          const wg = ctx.createRadialGradient(0, 0, innerClampR, 0, 0, r);
+          wg.addColorStop(0, 'rgba(255,255,255,0)');
+          wg.addColorStop(0.22, rainbowColors[idx]);
+          wg.addColorStop(0.86, rainbowColors[idx]);
+          wg.addColorStop(1, 'rgba(255,255,255,0.14)');
+          ctx.fillStyle = wg;
+          ctx.fill();
+        }
+      }
+
+      // Sharp fixed specular diagonal flash
+      const spec = ctx.createLinearGradient(-r, -r * 0.72, r, r * 0.72);
+      spec.addColorStop(0, 'rgba(255,255,255,0)');
+      spec.addColorStop(0.45, 'rgba(255,255,255,0.02)');
+      spec.addColorStop(0.5, isPS1 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.34)');
+      spec.addColorStop(0.55, 'rgba(255,255,255,0.02)');
+      spec.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = spec;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.restore();
+
+      // Translucent polycarbonate inner clamp ring
+      ctx.beginPath();
+      ctx.arc(0, 0, innerClampR, 0, Math.PI * 2);
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2, true);
+      ctx.fillStyle = isPS1 ? 'rgba(8, 8, 16, 0.72)' : 'rgba(18, 24, 38, 0.45)';
+      ctx.fill('evenodd');
+
+      // Stacking ring & mirror band detail
+      ctx.beginPath();
+      ctx.arc(0, 0, innerClampR * 0.78, 0, Math.PI * 2);
+      ctx.strokeStyle = isPS1 ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.52)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(0, 0, gr, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(255,255,255,${intensity})`;
-      ctx.lineWidth = 0.6;
+      ctx.arc(0, 0, innerClampR, 0, Math.PI * 2);
+      ctx.strokeStyle = isPS1 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = 2;
       ctx.stroke();
+
+      ctx.restore(); // end optical disc ring clip
+
+      // Outer & inner polycarbonate bevel borders
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.strokeStyle = isPS1 ? 'rgba(255,255,255,0.26)' : 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2);
+      ctx.strokeStyle = isPS1 ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.48)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.restore();
+      return;
     }
 
-    // ── Shine reflection (stays fixed) ──
-    ctx.save();
-    ctx.rotate(-rotation); // counter-rotate
-    const shine = ctx.createLinearGradient(-r, -r, r * 0.5, r * 0.5);
-    shine.addColorStop(0, 'rgba(255,255,255,0)');
-    shine.addColorStop(0.4, 'rgba(255,255,255,0.02)');
-    shine.addColorStop(0.5, 'rgba(255,255,255,0.07)');
-    shine.addColorStop(0.6, 'rgba(255,255,255,0.02)');
-    shine.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.beginPath();
-    ctx.arc(0, 0, r, 0, Math.PI * 2);
-    ctx.fillStyle = shine;
-    ctx.fill();
-    ctx.restore();
+    // ═══════════════════════════════════════════════════
+    // STYLE 1, 2 & 3: VINYLE NOIR / VINYLE COLORÉ / PICTURE DISC
+    // ═══════════════════════════════════════════════════
+    ctx.rotate(rotation);
 
-    // ── Label ──
-    ctx.beginPath();
-    ctx.arc(0, 0, labelR, 0, Math.PI * 2);
-    if (coverImg) {
+    if (discStyle === 'vinyl-picture') {
+      // Clear outer vinyl lip rim
+      const artR = r * 0.968;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(22, 22, 32, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Full-disc artwork
       ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, artR, 0, Math.PI * 2);
       ctx.clip();
-      // Configurable zoom + pan for cover art inside the label (aspect-ratio preserved)
-      const coverZoom = config.coverZoom ?? 1;
-      const coverPanX = config.coverPanX ?? 0;
-      const coverPanY = config.coverPanY ?? 0;
-      const drawSize = labelR * 2 * coverZoom;
-      const drawX = -drawSize / 2 + coverPanX;
-      const drawY = -drawSize / 2 + coverPanY;
-      drawImageCover(ctx, coverImg, drawX, drawY, drawSize, drawSize);
+      if (coverImg) {
+        drawCoverInCircle(artR, artR / Math.max(labelR, 1));
+      } else {
+        const picGrad = ctx.createRadialGradient(0, 0, 10, 0, 0, artR);
+        picGrad.addColorStop(0, rgba(config.accentColor, 0.72));
+        picGrad.addColorStop(0.65, rgba(config.accentColor, 0.32));
+        picGrad.addColorStop(1, '#10101c');
+        ctx.fillStyle = picGrad;
+        ctx.fillRect(-artR, -artR, artR * 2, artR * 2);
+        ctx.save();
+        ctx.rotate(-rotation);
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.font = `bold ${Math.round(r * 0.13)}px 'Outfit', sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('PICTURE DISC', 0, 0);
+        ctx.restore();
+      }
       ctx.restore();
 
-      // Label border
+      // Grooves pressed across the picture disc (dark + light alternating so readable on any art)
+      const grooveStart = r * 0.24;
+      for (let i = 0; i < GROOVE_COUNT; i++) {
+        const t = i / GROOVE_COUNT;
+        const gr = grooveStart + (artR - grooveStart - 8) * t;
+        const wave = Math.sin(t * 15 + rotation * 2.5) * 0.5 + 0.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, gr, 0, Math.PI * 2);
+        ctx.strokeStyle = i % 2 === 0
+          ? `rgba(0,0,0,${0.12 + mid * 0.08 * wave})`
+          : `rgba(255,255,255,${0.06 + mid * 0.14 * wave})`;
+        ctx.lineWidth = 0.85;
+        ctx.stroke();
+      }
+
+      // Inner press ring
       ctx.beginPath();
-      ctx.arc(0, 0, labelR, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    } else {
-      const labelGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, labelR);
-      labelGrad.addColorStop(0, rgba(config.accentColor, 0.3));
-      labelGrad.addColorStop(0.6, rgba(config.accentColor, 0.15));
-      labelGrad.addColorStop(1, rgba(config.accentColor, 0.08));
-      ctx.fillStyle = labelGrad;
-      ctx.fill();
-      ctx.strokeStyle = rgba(config.accentColor, 0.2);
-      ctx.lineWidth = 2;
+      ctx.arc(0, 0, r * 0.22, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Default label text
+      // Glossy fixed vinyl specular shine
       ctx.save();
       ctx.rotate(-rotation);
-      ctx.fillStyle = 'rgba(255,255,255,0.45)';
-      ctx.font = `bold ${labelR * 0.25}px 'Outfit', sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('VGM', 0, -labelR * 0.12);
-      ctx.font = `${labelR * 0.16}px 'Outfit', sans-serif`;
-      ctx.fillStyle = 'rgba(255,255,255,0.25)';
-      ctx.fillText('VINYL', 0, labelR * 0.16);
+      const picShine = ctx.createLinearGradient(-r, -r, r * 0.65, r * 0.65);
+      picShine.addColorStop(0, 'rgba(255,255,255,0)');
+      picShine.addColorStop(0.42, 'rgba(255,255,255,0.03)');
+      picShine.addColorStop(0.5, 'rgba(255,255,255,0.18)');
+      picShine.addColorStop(0.58, 'rgba(255,255,255,0.03)');
+      picShine.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = picShine;
+      ctx.fill();
       ctx.restore();
+    } else {
+      // ── Classic Black Vinyl OR Colored/Marbled Vinyl ──
+      const isColored = discStyle === 'vinyl-colored';
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      const discGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+      if (isColored) {
+        const { r: cr, g: cg, b: cb } = hexToRgb(discAccent);
+        discGrad.addColorStop(0, `rgba(${Math.round(cr * 0.48)},${Math.round(cg * 0.48)},${Math.round(cb * 0.48)},0.96)`);
+        discGrad.addColorStop(0.32, `rgba(${Math.round(cr * 0.78)},${Math.round(cg * 0.78)},${Math.round(cb * 0.78)},0.88)`);
+        discGrad.addColorStop(0.72, `rgba(${Math.round(cr * 0.44)},${Math.round(cg * 0.44)},${Math.round(cb * 0.44)},0.93)`);
+        discGrad.addColorStop(1, `rgba(${Math.round(cr * 0.22)},${Math.round(cg * 0.22)},${Math.round(cb * 0.22)},0.98)`);
+      } else {
+        discGrad.addColorStop(0, '#1a1a1a');
+        discGrad.addColorStop(0.2, '#0f0f0f');
+        discGrad.addColorStop(0.5, '#111111');
+        discGrad.addColorStop(0.8, '#0d0d0d');
+        discGrad.addColorStop(1, '#0a0a0a');
+      }
+      ctx.fillStyle = discGrad;
+      ctx.fill();
+
+      // Marbled swirl veins for colored vinyl (spins with the disc)
+      if (isColored) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.clip();
+        for (let s = 0; s < 6; s++) {
+          const a = (s / 6) * Math.PI * 2 + 0.3;
+          const sx = Math.cos(a) * r * 0.56;
+          const sy = Math.sin(a) * r * 0.56;
+          const g = ctx.createRadialGradient(sx, sy, r * 0.04, sx, sy, r * 0.62);
+          g.addColorStop(0, s % 2 === 0 ? 'rgba(255,255,255,0.24)' : 'rgba(0,0,0,0.30)');
+          g.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(-r, -r, r * 2, r * 2);
+        }
+        ctx.restore();
+
+        // Crisp translucent rim highlight
+        ctx.beginPath();
+        ctx.arc(0, 0, r - 1, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      // ── Grooves ──
+      for (let i = 0; i < GROOVE_COUNT; i++) {
+        const t = i / GROOVE_COUNT;
+        const gr = labelR + (r - labelR - 8) * t;
+        const wave = Math.sin(t * 15 + rotation * 2.5) * 0.5 + 0.5;
+        const intensity = isColored
+          ? 0.05 + mid * 0.14 * wave
+          : 0.02 + mid * 0.12 * wave;
+
+        ctx.beginPath();
+        ctx.arc(0, 0, gr, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255,255,255,${intensity})`;
+        ctx.lineWidth = isColored ? 0.75 : 0.6;
+        ctx.stroke();
+      }
+
+      // ── Shine reflection (stays fixed) ──
+      ctx.save();
+      ctx.rotate(-rotation); // counter-rotate
+      const shine = ctx.createLinearGradient(-r, -r, r * 0.5, r * 0.5);
+      shine.addColorStop(0, 'rgba(255,255,255,0)');
+      shine.addColorStop(0.4, 'rgba(255,255,255,0.02)');
+      shine.addColorStop(0.5, isColored ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)');
+      shine.addColorStop(0.6, 'rgba(255,255,255,0.02)');
+      shine.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = shine;
+      ctx.fill();
+      ctx.restore();
+
+      // ── Label ──
+      ctx.beginPath();
+      ctx.arc(0, 0, labelR, 0, Math.PI * 2);
+      if (coverImg) {
+        ctx.save();
+        ctx.clip();
+        drawCoverInCircle(labelR, 1);
+        ctx.restore();
+
+        // Label border
+        ctx.beginPath();
+        ctx.arc(0, 0, labelR, 0, Math.PI * 2);
+        ctx.strokeStyle = isColored ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.12)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        drawDefaultLabel(labelR, 'VINYL');
+      }
     }
 
     // ── Center spindle hole ──
@@ -623,8 +926,8 @@ export function createRenderer(canvas) {
     ctx.arc(0, 0, 8, 0, Math.PI * 2);
     ctx.fillStyle = '#06060c';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 1.5;
     ctx.stroke();
 
     ctx.restore();

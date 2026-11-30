@@ -703,6 +703,99 @@ export default function ControlPanel({
         {/* ──────────────────────────────────── */}
         {activeTab === 'style' && (<>
           <div style={cardBlock}>
+            <div style={blockTitle(accent)}>Style du disque</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
+              {[
+                {
+                  k: 'vinyl', l: 'Vinyle noir',
+                  preview: 'radial-gradient(circle, #3f3f46 0%, #3f3f46 28%, #141418 30%, #09090d 100%)',
+                },
+                {
+                  k: 'vinyl-colored', l: 'Vinyle coloré',
+                  preview: `radial-gradient(circle, #ffffff33 0%, ${toHex6(config.discColor, accent)} 30%, #12121a 100%)`,
+                },
+                {
+                  k: 'vinyl-picture', l: 'Picture Disc',
+                  preview: `conic-gradient(from 45deg, ${accent}, #f472b6, #38bdf8, ${accent})`,
+                },
+                {
+                  k: 'cd', l: 'CD Holo',
+                  preview: 'conic-gradient(from 0deg, #e2e8f0, #f472b6, #fde047, #34d399, #38bdf8, #a78bfa, #e2e8f0)',
+                },
+                {
+                  k: 'cd-ps1', l: 'Disque PS1',
+                  preview: 'conic-gradient(from 20deg, #0b0b12, #1e1b4b, #38bdf855, #09090f, #a78bfa55, #0b0b12)',
+                },
+              ].map(d => {
+                const active = (config.discStyle || 'vinyl') === d.k;
+                const isCD = d.k === 'cd' || d.k === 'cd-ps1';
+                return (
+                  <button
+                    key={d.k}
+                    type="button"
+                    onClick={() => set('discStyle', d.k)}
+                    style={{
+                      display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5,
+                      padding: '8px 4px', borderRadius: 8, cursor: 'pointer',
+                      border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.07)',
+                      background: active ? `${accent}1e` : 'rgba(255,255,255,0.025)',
+                      color: active ? accent : 'rgba(241,240,245,0.68)',
+                      fontSize: 10, fontWeight: 600,
+                    }}
+                  >
+                    <span style={{
+                      width: 24, height: 24, borderRadius: '50%',
+                      background: d.preview,
+                      border: '1px solid rgba(255,255,255,0.22)',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      boxShadow: active ? `0 0 10px ${accent}55` : '0 2px 5px rgba(0,0,0,0.45)',
+                    }}>
+                      <span style={{
+                        width: isCD ? 7 : 4, height: isCD ? 7 : 4, borderRadius: '50%',
+                        background: '#0a0a12', border: '1px solid rgba(255,255,255,0.3)',
+                      }} />
+                    </span>
+                    <span>{d.l}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {config.discStyle === 'vinyl-colored' && (
+              <div style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                padding: '6px 9px', borderRadius: 7, background: 'rgba(255,255,255,0.03)',
+                border: '1px solid rgba(255,255,255,0.07)',
+              }}>
+                <span style={{ fontSize: 11, color: 'rgba(241,240,245,0.72)' }}>Teinte du vinyle</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="color"
+                    value={toHex6(config.discColor, accent)}
+                    onChange={e => set('discColor', e.target.value)}
+                    style={{ width: 26, height: 22, padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
+                  />
+                  {config.discColor ? (
+                    <button
+                      type="button"
+                      onClick={() => set('discColor', '')}
+                      style={{
+                        padding: '3px 7px', borderRadius: 5, fontSize: 10, cursor: 'pointer',
+                        border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.05)',
+                        color: 'rgba(241,240,245,0.75)',
+                      }}
+                    >
+                      Auto
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: 10, color: 'rgba(241,240,245,0.45)' }}>Suit l’accent</span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div style={cardBlock}>
             <div style={blockTitle(accent)}>Templates complets</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
               {STYLE_TEMPLATES.map(t => {

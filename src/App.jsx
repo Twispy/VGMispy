@@ -71,6 +71,8 @@ const DEFAULT_CONFIG = {
   bgMode: 'file',
   bgColor: '#0d0d1a',
   autoPaletteFromCover: false,
+  discStyle: 'vinyl',          // 'vinyl' | 'vinyl-colored' | 'vinyl-picture' | 'cd' | 'cd-ps1'
+  discColor: '',               // empty = follows accentColor (for vinyl-colored)
   showHookIntro: false,
   hookText: "You forgot this masterpiece...",
   hookTextFontSize: 42,
