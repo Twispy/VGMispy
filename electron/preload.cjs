@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkRecovery: () => ipcRenderer.invoke('autosave:checkRecovery'),
   clearAutosave: () => ipcRenderer.invoke('autosave:clear'),
 
+  // Shell
+  showInFolder: (filePath) => ipcRenderer.invoke('shell:showInFolder', filePath),
+
   // Check if running in Electron
   isElectron: true,
 });

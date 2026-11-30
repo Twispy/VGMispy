@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import ControlPanel from './ui/ControlPanel';
 import PreviewTimeline from './ui/PreviewTimeline';
 import CanvasEditorOverlay from './ui/CanvasEditorOverlay';
+import { ToastStack, ExportWarningsModal, ApiKeysModal } from './ui/ToastAndModals';
 import { createRenderer } from './engine/CanvasRenderer';
 import { createAudioAnalyzer } from './engine/AudioAnalyzer';
 import { createExporter } from './engine/VideoExporter';
@@ -151,6 +152,29 @@ export default function App() {
   const [coverName, setCoverName] = useState('');
   const [bgName, setBgName] = useState('');
   const [gameImageName, setGameImageName] = useState('');
+  const [watermarkName, setWatermarkName] = useState('');
+  const [showApiKeys, setShowApiKeys] = useState(false);
+  const [pendingWarnings, setPendingWarnings] = useState(null); // { warnings, opts }
+  const [toasts, setToasts] = useState([]);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const quickAudioInputRef = useRef(null);
+
+  const dismissToast = useCallback((id) => {
+    setToasts(prev => prev.filter(t => t.id !== id));
+  }, []);
+
+  const addToast = useCallback((message, type = 'info', action = null) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts(prev => [...prev.slice(-3), {
+      id, message, type,
+      actionLabel: action?.actionLabel || null,
+      onAction: action?.onAction || null,
+    }]);
+    setTimeout(() => {
+      setToasts(prev => prev.filter(t => t.id !== id));
+    }, action ? 6500 : 3500);
+  }, []);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportPhase, setExportPhase] = useState('');
@@ -402,8 +426,32 @@ export default function App() {
       next.push({ ...config });
       historyRef.current = next.slice(-60); // keep last 60 states
       historyIdxRef.current = historyRef.current.length - 1;
+      setCanUndo(historyIdxRef.current > 0);
+      setCanRedo(false);
     }, 400);
   }, [config]);
+
+  const handleUndo = useCallback(() => {
+    const idx = historyIdxRef.current;
+    if (idx > 0) {
+      historyIdxRef.current = idx - 1;
+      isUndoRedoRef.current = true;
+      setConfig(historyRef.current[historyIdxRef.current]);
+      setCanUndo(historyIdxRef.current > 0);
+      setCanRedo(historyIdxRef.current < historyRef.current.length - 1);
+    }
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    const idx = historyIdxRef.current;
+    if (idx < historyRef.current.length - 1) {
+      historyIdxRef.current = idx + 1;
+      isUndoRedoRef.current = true;
+      setConfig(historyRef.current[historyIdxRef.current]);
+      setCanUndo(historyIdxRef.current > 0);
+      setCanRedo(historyIdxRef.current < historyRef.current.length - 1);
+    }
+  }, []);
 
   // ── Sync loopPreview to ref (accessible in rAF closure) ──
   useEffect(() => { loopPreviewRef.current = loopPreview; }, [loopPreview]);
@@ -612,14 +660,24 @@ export default function App() {
   }, [playHookTTS]);
 
   // ══════════════════════════════════════════
-  // COVER ART
+  // COVER ART & WATERMARK (with clear handlers)
   // ══════════════════════════════════════════
   const handleLoadWatermark = useCallback((file, explicitPath = null) => {
     if (watermarkUrlRef.current) URL.revokeObjectURL(watermarkUrlRef.current);
     const url = URL.createObjectURL(file);
     watermarkUrlRef.current = url;
     watermarkPathRef.current = explicitPath || file.path || null;
+    setWatermarkName(file.name);
+    setConfig(prev => ({ ...prev, watermarkEnabled: true }));
     rendererRef.current?.setWatermark(url);
+  }, []);
+
+  const handleClearWatermark = useCallback(() => {
+    if (watermarkUrlRef.current) { URL.revokeObjectURL(watermarkUrlRef.current); watermarkUrlRef.current = null; }
+    watermarkPathRef.current = null;
+    setWatermarkName('');
+    setConfig(prev => ({ ...prev, watermarkEnabled: false }));
+    rendererRef.current?.setWatermark(null);
   }, []);
 
   const handleLoadCover = useCallback((file, explicitPath = null) => {
@@ -630,6 +688,14 @@ export default function App() {
     coverPathRef.current = explicitPath || file.path || null;
     setCoverName(file.name);
     return rendererRef.current?.setCoverArt(url);
+  }, []);
+
+  const handleClearCover = useCallback(() => {
+    if (coverUrlRef.current) { URL.revokeObjectURL(coverUrlRef.current); coverUrlRef.current = null; }
+    coverPathRef.current = null;
+    coverHttpUrlRef.current = null;
+    setCoverName('');
+    rendererRef.current?.setCoverArt(null);
   }, []);
 
   // ══════════════════════════════════════════
@@ -736,6 +802,19 @@ export default function App() {
     rendererRef.current?.setGameplayVideo(video);
   }, []);
 
+  const handleClearGameplay = useCallback(() => {
+    if (gameplayVideoRef.current) {
+      gameplayVideoRef.current.pause();
+      gameplayVideoRef.current.src = '';
+      gameplayVideoRef.current = null;
+    }
+    if (gameplayUrlRef.current) { URL.revokeObjectURL(gameplayUrlRef.current); gameplayUrlRef.current = null; }
+    gameplayPathRef.current = null;
+    setGameplayName('');
+    setGameplayDuration(0);
+    rendererRef.current?.setGameplayVideo(null);
+  }, []);
+
   // ══════════════════════════════════════════
   // BACKGROUND
   // ══════════════════════════════════════════
@@ -791,8 +870,23 @@ export default function App() {
       rendererRef.current?.setBackgroundVideo(video);
     } else {
       bgFileRef.current = { url, type: 'image' };
+      setBgDuration(0);
       rendererRef.current?.setBackground(url, 'image');
     }
+  }, []);
+
+  const handleClearBackground = useCallback(() => {
+    if (bgVideoRef.current) {
+      bgVideoRef.current.pause();
+      bgVideoRef.current.src = '';
+      bgVideoRef.current = null;
+    }
+    if (bgUrlRef.current) { URL.revokeObjectURL(bgUrlRef.current); bgUrlRef.current = null; }
+    bgFileRef.current = { url: null, type: null };
+    bgPathRef.current = null;
+    setBgName('');
+    setBgDuration(0);
+    rendererRef.current?.setBackground(null, 'none');
   }, []);
 
   // ══════════════════════════════════════════
@@ -820,12 +914,11 @@ export default function App() {
     const result = findBestHighlight(waveformData, audioDuration, currentDuration);
     if (result) {
       setConfig(prev => ({ ...prev, exportStart: result.start, exportEnd: result.end }));
+      addToast('Meilleur passage détecté !', 'info');
     }
-  }, [waveformData, audioDuration, config.exportStart, config.exportEnd]);
+  }, [waveformData, audioDuration, config.exportStart, config.exportEnd, addToast]);
 
-  // opts: { outputPath, silent, configOverride, onDone } — used by the batch export queue to
-  // write directly to a known path with no blocking dialogs/alerts/confirms,
-  // with an explicit config snapshot (never stale closure) and completion callback.
+  // opts: { outputPath, silent, skipWarnings, configOverride, onDone }
   const handleExport = useCallback(async (opts = {}) => {
     const renderer = rendererRef.current;
     const audio = audioRef.current;
@@ -833,18 +926,16 @@ export default function App() {
 
     if (!renderer) return;
     if (!audio) {
-      if (!opts.silent) alert('Charge un fichier audio d\'abord !');
+      if (!opts.silent) addToast('Charge d’abord une piste audio (onglet Projet) !', 'info');
       opts.onDone?.({ success: false, error: 'No audio loaded' });
       return;
     }
 
-    if (!opts.silent) {
+    if (!opts.silent && !opts.skipWarnings) {
       const warnings = getExportWarnings(cfg, { coverName, audioDuration, defaults: DEFAULT_CONFIG });
       if (warnings.length > 0) {
-        const proceed = window.confirm(
-          "⚠️ Avant d'exporter :\n\n" + warnings.map(w => '• ' + w).join('\n') + '\n\nExporter quand même ?'
-        );
-        if (!proceed) return;
+        setPendingWarnings({ warnings, opts });
+        return;
       }
     }
 
@@ -903,9 +994,15 @@ export default function App() {
           setExportStats(null);
           if (result.success) {
             console.log(`Offline export complete (${result.encoderUsed}):`, result.path);
+            if (!opts.silent) {
+              addToast('Vidéo exportée avec succès !', 'success', {
+                actionLabel: '📂 Ouvrir',
+                onAction: () => window.electronAPI?.showInFolder?.(result.path),
+              });
+            }
           } else if (result.error !== 'Cancelled') {
             if (opts.silent) console.error('Batch offline export error:', result.error);
-            else alert('Export error: ' + result.error);
+            else addToast('Erreur export : ' + result.error, 'error');
           }
           opts.onDone?.(result);
         },
@@ -988,9 +1085,15 @@ export default function App() {
         setIsPlaying(false);
         if (result.success) {
           console.log('Export complete:', result.path);
+          if (!opts.silent) {
+            addToast('Vidéo exportée avec succès !', 'success', {
+              actionLabel: '📂 Ouvrir',
+              onAction: () => window.electronAPI?.showInFolder?.(result.path),
+            });
+          }
         } else if (result.error !== 'Cancelled') {
           if (opts.silent) console.error('Batch export error:', result.error);
-          else alert('Export error: ' + result.error);
+          else addToast('Erreur export : ' + result.error, 'error');
         }
         opts.onDone?.(result);
       },
@@ -1002,7 +1105,7 @@ export default function App() {
         renderer.startFadeOut(fadeOutDur);
       }, Math.max(0, (duration - fadeOutDur) * 1000));
     }
-  }, [coverName, audioDuration, generateElevenLabsVoice]);
+  }, [coverName, audioDuration, generateElevenLabsVoice, addToast]);
 
   // ══════════════════════════════════════════
   // BATCH EXPORT QUEUE
@@ -1016,7 +1119,7 @@ export default function App() {
 
   const handleAddToQueue = useCallback(() => {
     if (!audioPathRef.current) {
-      alert("Impossible d'ajouter à la file : le chemin du fichier audio est introuvable (recharge-le depuis le bouton Audio Track).");
+      addToast("Recharge la piste audio depuis le bouton Piste audio pour l'ajouter à la file.", 'error');
       return;
     }
     const cfg = configRef.current;
@@ -1029,7 +1132,8 @@ export default function App() {
       coverHttpUrl: coverHttpUrlRef.current,
       coverName,
     }]);
-  }, [coverName]);
+    addToast(`« ${cfg.trackTitle || 'Sans titre'} » ajouté à la file`, 'info');
+  }, [coverName, addToast]);
 
   const handleRemoveFromQueue = useCallback((id) => {
     setExportQueue(prev => prev.filter(item => item.id !== id));
@@ -1142,7 +1246,13 @@ export default function App() {
     const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
     const buffer = Uint8Array.from(atob(base64), c => c.charCodeAt(0)).buffer;
     const saveResult = await window.electronAPI.saveThumbnail(buffer);
-    if (saveResult?.success) console.log('Thumbnail saved:', saveResult.path);
+    if (saveResult?.success) {
+      console.log('Thumbnail saved:', saveResult.path);
+      addToast('Miniature PNG enregistrée !', 'success', {
+        actionLabel: '📂 Ouvrir',
+        onAction: () => window.electronAPI?.showInFolder?.(saveResult.path),
+      });
+    }
 
     if (resumeAfter) {
       audio.play().then(() => setIsPlaying(true)).catch(() => {});
@@ -1246,8 +1356,9 @@ export default function App() {
     if (result.success) {
       console.log('Project saved:', result.path);
       refreshRecentProjects();
+      addToast('Projet sauvegardé !', 'success');
     }
-  }, [config, audioName, coverName, bgName, gameImageName, gameplayName, refreshRecentProjects]);
+  }, [config, audioName, coverName, bgName, gameImageName, gameplayName, refreshRecentProjects, addToast]);
 
   const handleLoadProject = useCallback(async () => {
     if (!window.electronAPI?.isElectron) return;
@@ -1391,8 +1502,23 @@ export default function App() {
       formatMetadataText(metadataResult),
       `${safeName}-metadata.txt`
     );
-    if (result?.success) console.log('Metadata saved:', result.path);
-  }, [metadataResult, config.trackTitle]);
+    if (result?.success) {
+      console.log('Metadata saved:', result.path);
+      addToast('Métadonnées enregistrées (.txt) !', 'success', {
+        actionLabel: '📂 Ouvrir',
+        onAction: () => window.electronAPI?.showInFolder?.(result.path),
+      });
+    }
+  }, [metadataResult, config.trackTitle, addToast]);
+
+  const handleCopyMetadata = useCallback(() => {
+    if (!metadataResult) return;
+    navigator.clipboard?.writeText(formatMetadataText(metadataResult)).then(() => {
+      addToast('Métadonnées copiées dans le presse-papiers !', 'success');
+    }).catch(() => {});
+  }, [metadataResult, addToast]);
+
+  const getCurrentAudioTime = useCallback(() => audioRef.current?.currentTime || 0, []);
 
   // ══════════════════════════════════════════
   // HOOK SUGGESTIONS (Claude API)
@@ -1540,22 +1666,12 @@ export default function App() {
       // Ctrl+Z = undo
       if (e.ctrlKey && e.code === 'KeyZ' && !e.shiftKey) {
         e.preventDefault();
-        const idx = historyIdxRef.current;
-        if (idx > 0) {
-          historyIdxRef.current = idx - 1;
-          isUndoRedoRef.current = true;
-          setConfig(historyRef.current[historyIdxRef.current]);
-        }
+        handleUndo();
       }
       // Ctrl+Y / Ctrl+Shift+Z = redo
       if ((e.ctrlKey && e.code === 'KeyY') || (e.ctrlKey && e.shiftKey && e.code === 'KeyZ')) {
         e.preventDefault();
-        const idx = historyIdxRef.current;
-        if (idx < historyRef.current.length - 1) {
-          historyIdxRef.current = idx + 1;
-          isUndoRedoRef.current = true;
-          setConfig(historyRef.current[historyIdxRef.current]);
-        }
+        handleRedo();
       }
       // Ctrl+S = save project
       if (e.ctrlKey && e.code === 'KeyS') {
@@ -1570,7 +1686,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, handleSaveProject, handleLoadProject]);
+  }, [togglePlay, handleSaveProject, handleLoadProject, handleUndo, handleRedo]);
 
   // ══════════════════════════════════════════
   // RENDER
@@ -1662,36 +1778,70 @@ export default function App() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          paddingRight: 320, // room for panel
+          paddingRight: 360, // room for 360px studio panel
           position: 'relative',
         }}
       >
-        {/* ── Safe Zone + Direct Edit buttons ── */}
+        {/* Hidden quick-start audio picker for onboarding button */}
+        <input
+          ref={quickAudioInputRef}
+          type="file"
+          accept="audio/*,.mp3,.wav,.ogg,.flac,.aac,.m4a,.opus,.wma,.aiff,.aif"
+          hidden
+          onChange={e => { if (e.target.files[0]) handleLoadAudio(e.target.files[0]); e.target.value = ''; }}
+        />
+
+        {/* ── Top floating preview toolbar: Undo/Redo + Edit + Safe Zones ── */}
         <div style={{
-          position: 'absolute', top: 16, left: '50%',
-          transform: 'translateX(calc(-50% - 160px))',
-          zIndex: 60, display: 'flex', gap: 6,
+          position: 'absolute', top: 14, left: '50%',
+          transform: 'translateX(calc(-50% - 180px))',
+          zIndex: 60, display: 'flex', gap: 5, alignItems: 'center',
+          background: 'rgba(10, 10, 18, 0.72)', backdropFilter: 'blur(10px)',
+          padding: '4px 6px', borderRadius: 9, border: '1px solid rgba(255,255,255,0.08)',
         }}>
           <button
-            onClick={() => setCanvasEditMode(v => !v)}
-            title="Activer/désactiver le glisser-déposer direct sur le canvas (touche E)"
+            onClick={handleUndo}
+            disabled={!canUndo}
+            title="Annuler (Ctrl+Z)"
             style={{
-              padding: '4px 12px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
+              padding: '4px 8px', fontSize: 12, cursor: canUndo ? 'pointer' : 'not-allowed', borderRadius: 6,
+              opacity: canUndo ? 1 : 0.3,
+              background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
+              color: '#f1f0f5',
+            }}
+          >↩</button>
+          <button
+            onClick={handleRedo}
+            disabled={!canRedo}
+            title="Refaire (Ctrl+Y)"
+            style={{
+              padding: '4px 8px', fontSize: 12, cursor: canRedo ? 'pointer' : 'not-allowed', borderRadius: 6,
+              opacity: canRedo ? 1 : 0.3,
+              background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
+              color: '#f1f0f5',
+            }}
+          >↪</button>
+          <div style={{ width: 1, height: 16, background: 'rgba(255,255,255,0.1)', margin: '0 2px' }} />
+          <button
+            onClick={() => setCanvasEditMode(v => !v)}
+            title="Activer/verrouiller le glisser-déposer direct sur l’aperçu (touche E)"
+            style={{
+              padding: '4px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
               fontFamily: "'Space Mono', monospace",
-              background: canvasEditMode ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.06)',
-              border: `1px solid ${canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.15)'}`,
-              color: canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.35)',
+              background: canvasEditMode ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.05)',
+              border: `1px solid ${canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.12)'}`,
+              color: canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.45)',
             }}
           >✋ Éditer</button>
           {[{ id: 'tiktok', label: '🎵 TikTok' }, { id: 'shorts', label: '▶ Shorts' }].map(({ id, label }) => {
             const active = safeZoneMode === id;
             return (
               <button key={id} onClick={() => setSafeZoneMode(active ? null : id)} style={{
-                padding: '4px 12px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
+                padding: '4px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
                 fontFamily: "'Space Mono', monospace",
-                background: active ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.06)',
-                border: `1px solid ${active ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.15)'}`,
-                color: active ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.35)',
+                background: active ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.05)',
+                border: `1px solid ${active ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.12)'}`,
+                color: active ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.45)',
               }}>{label}</button>
             );
           })}
@@ -1887,28 +2037,35 @@ export default function App() {
           }
         })()}
 
-        {/* Play hint */}
-        {audioRef.current && !isPlaying && (
-          <div style={{
-            position: 'absolute', bottom: 40, left: 'calc(50% - 160px)',
-            transform: 'translateX(-50%)',
-            background: 'rgba(0,0,0,0.6)', borderRadius: 12,
-            padding: '8px 20px', backdropFilter: 'blur(10px)',
-            fontSize: 12, color: 'rgba(255,255,255,0.5)',
-            fontFamily: "'Space Mono', monospace", zIndex: 50,
-            pointerEvents: 'none',
-          }}>
-            ▶ Press Space to play
-          </div>
+        {/* Guided onboarding prompt when no audio is loaded yet */}
+        {!audioName && (
+          <button
+            type="button"
+            onClick={() => quickAudioInputRef.current?.click()}
+            style={{
+              position: 'absolute', bottom: 26, left: '50%',
+              transform: 'translateX(calc(-50% - 180px))',
+              background: 'rgba(12, 12, 22, 0.88)', border: `1px dashed ${config.accentColor || '#a78bfa'}80`,
+              borderRadius: 12, padding: '10px 20px', backdropFilter: 'blur(12px)',
+              fontSize: 12.5, fontWeight: 600, color: '#f1f0f5',
+              fontFamily: "'Outfit', sans-serif", zIndex: 60, cursor: 'pointer',
+              boxShadow: '0 8px 28px rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', gap: 8,
+            }}
+          >
+            <span>🎵</span>
+            <span>Glisse ton fichier audio ici ou clique pour commencer</span>
+          </button>
         )}
 
-        {/* ── Audio Progress Bar + Timeline (preview only, not exported) ── */}
+        {/* ── Audio Playback Controls + Timeline (preview only, not exported) ── */}
         {audioDuration > 0 && (
           <div style={{
-            position: 'absolute', bottom: 18, left: '50%',
-            transform: 'translateX(calc(-50% - 160px))',
-            width: 'min(400px, 65%)',
+            position: 'absolute', bottom: 16, left: '50%',
+            transform: 'translateX(calc(-50% - 180px))',
+            width: 'min(440px, 68%)',
             zIndex: 60, userSelect: 'none',
+            background: 'rgba(10, 10, 18, 0.78)', backdropFilter: 'blur(12px)',
+            border: '1px solid rgba(255,255,255,0.08)', borderRadius: 12, padding: '10px 12px',
           }}>
             {/* ── Timeline ── */}
             <PreviewTimeline
@@ -1922,42 +2079,65 @@ export default function App() {
               }}
               onConfigChange={setConfig}
             />
-            {/* Time label + buttons */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-              <span ref={progressTimeRef} style={{
-                fontSize: 10, color: 'rgba(255,255,255,0.45)',
-                fontFamily: "'Space Mono', monospace",
-              }}>0:00 / 0:00</span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            {/* Clickable Playback Controls + Time + Quick actions */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  onClick={togglePlay}
+                  title="Lecture / Pause (Espace)"
+                  style={{
+                    width: 28, height: 28, borderRadius: '50%', cursor: 'pointer',
+                    background: config.accentColor || '#a78bfa', color: '#0a0a12',
+                    fontSize: 12, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    boxShadow: `0 0 12px ${config.accentColor || '#a78bfa'}55`, flexShrink: 0,
+                  }}
+                >{isPlaying ? '⏸' : '▶'}</button>
+                <button
+                  onClick={() => {
+                    if (audioRef.current) {
+                      audioRef.current.currentTime = configRef.current.exportStart || 0;
+                      rendererRef.current?.resetHookIntro();
+                    }
+                  }}
+                  title="Retour au début de la plage d’export (touche R)"
+                  style={{
+                    width: 24, height: 24, borderRadius: 6, cursor: 'pointer',
+                    background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)',
+                    color: 'rgba(241,240,245,0.75)', fontSize: 11,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  }}
+                >⏮</button>
+                <span ref={progressTimeRef} style={{
+                  fontSize: 10, color: 'rgba(255,255,255,0.55)',
+                  fontFamily: "'Space Mono', monospace",
+                }}>0:00 / 0:00</span>
+              </div>
+              <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
                 {/* Loop toggle */}
-                <button onClick={() => setLoopPreview(v => !v)} title="Boucler la zone d'export" style={{
-                  padding: '2px 8px', fontSize: 10, cursor: 'pointer', borderRadius: 4,
+                <button onClick={() => setLoopPreview(v => !v)} title="Boucler la plage d’export (touche L)" style={{
+                  padding: '3px 8px', fontSize: 10, cursor: 'pointer', borderRadius: 5,
                   fontFamily: "'Space Mono', monospace",
                   background: loopPreview ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.06)',
-                  border: `1px solid ${loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.15)'}`,
-                  color: loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.35)',
-                }}>⟳ Loop</button>
+                  border: `1px solid ${loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.14)'}`,
+                  color: loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.5)',
+                }}>⟳ Boucle</button>
                 {/* Thumbnail */}
-                <button onClick={() => handleExportThumbnail(false)} title="Exporter la frame actuelle en PNG" style={{
-                  padding: '2px 8px', fontSize: 10, cursor: 'pointer', borderRadius: 4,
+                <button onClick={() => handleExportThumbnail(false)} title="Enregistrer l’image actuelle en PNG" style={{
+                  padding: '3px 7px', fontSize: 10, cursor: 'pointer', borderRadius: 5,
                   fontFamily: "'Space Mono', monospace",
                   background: 'rgba(255,255,255,0.06)',
-                  border: '1px solid rgba(255,255,255,0.15)',
-                  color: 'rgba(255,255,255,0.35)',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  color: 'rgba(255,255,255,0.55)',
                 }}>🖼 PNG</button>
                 <button onClick={() => handleExportThumbnail(true)} disabled={!waveformData}
-                  title="Miniature sur le meilleur passage détecté" style={{
-                  padding: '2px 8px', fontSize: 10, cursor: waveformData ? 'pointer' : 'not-allowed',
-                  opacity: waveformData ? 1 : 0.4, borderRadius: 4,
+                  title="Miniature PNG sur le meilleur passage détecté" style={{
+                  padding: '3px 7px', fontSize: 10, cursor: waveformData ? 'pointer' : 'not-allowed',
+                  opacity: waveformData ? 1 : 0.4, borderRadius: 5,
                   fontFamily: "'Space Mono', monospace",
                   background: 'rgba(255,255,255,0.06)',
-                  border: '1px solid rgba(255,255,255,0.15)',
-                  color: 'rgba(255,255,255,0.35)',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  color: 'rgba(255,255,255,0.55)',
                 }}>🎯 PNG</button>
-                {/* Export range label */}
-                <span style={{ fontSize: 10, color: 'rgba(255,255,255,0.25)', fontFamily: "'Space Mono', monospace" }}>
-                  {`${Math.floor(config.exportStart/60)}:${String(Math.floor(config.exportStart%60)).padStart(2,'0')}→${Math.floor(config.exportEnd/60)}:${String(Math.floor(config.exportEnd%60)).padStart(2,'0')}`}
-                </span>
               </div>
             </div>
 
@@ -2050,27 +2230,30 @@ export default function App() {
 
         {/* Resolution badge */}
         <div style={{
-          position: 'absolute', top: 12, left: 12,
+          position: 'absolute', top: 14, left: 14,
           background: 'rgba(0,0,0,0.5)', borderRadius: 6,
           padding: '4px 10px', fontSize: 10,
-          color: 'rgba(255,255,255,0.3)',
+          color: 'rgba(255,255,255,0.38)',
           fontFamily: "'Space Mono', monospace",
           backdropFilter: 'blur(6px)', zIndex: 50,
         }}>
-          Preview — 1080×1920 native
+          Aperçu 1080×1920
         </div>
       </div>
 
-      {/* ── Control Panel ── */}
+      {/* ── Control Panel (5-tab Studio) ── */}
       <ControlPanel
         config={config}
         onConfigChange={setConfig}
         onLoadAudio={handleLoadAudio}
         onLoadCover={handleLoadCover}
         onLoadBackground={handleLoadBackground}
-        onLoadGameImage={handleLoadGameImage}
         onLoadWatermark={handleLoadWatermark}
         onLoadGameplay={handleLoadGameplay}
+        onClearCover={handleClearCover}
+        onClearBackground={handleClearBackground}
+        onClearGameplay={handleClearGameplay}
+        onClearWatermark={handleClearWatermark}
         onExport={handleExport}
         onCancelExport={handleCancelExport}
         onFindHighlight={handleFindHighlight}
@@ -2083,17 +2266,19 @@ export default function App() {
         audioName={audioName}
         coverName={coverName}
         bgName={bgName}
-        gameImageName={gameImageName}
         gameplayName={gameplayName}
+        watermarkName={watermarkName}
         gameplayDuration={gameplayDuration}
         bgDuration={bgDuration}
         audioDuration={audioDuration}
         waveformData={waveformData}
         normGain={normGain}
+        getCurrentAudioTime={getCurrentAudioTime}
         onSaveProject={handleSaveProject}
         onLoadProject={handleLoadProject}
         recentProjects={recentProjects}
         onLoadFromPath={handleLoadFromPath}
+        onOpenApiKeys={() => setShowApiKeys(true)}
         onGenerateElevenLabs={generateElevenLabsVoice}
         hookTTSError={hookTTSError}
         onGenerateAnecdotes={handleGenerateAnecdotes}
@@ -2104,6 +2289,7 @@ export default function App() {
         metadataError={metadataError}
         metadataResult={metadataResult}
         onSaveMetadata={handleSaveMetadata}
+        onCopyMetadata={handleCopyMetadata}
         onGenerateHooks={handleGenerateHooks}
         hookSuggestions={hookSuggestions}
         hookSuggestLoading={hookSuggestLoading}
@@ -2119,6 +2305,25 @@ export default function App() {
         gameSearchResults={gameSearchResults}
         gameSearchError={gameSearchError}
         onSelectGame={handleSelectGame}
+      />
+
+      {/* ── Non-blocking Toasts & Modals ── */}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} accentColor={config.accentColor} />
+      <ExportWarningsModal
+        warnings={pendingWarnings?.warnings}
+        accentColor={config.accentColor}
+        onCancel={() => setPendingWarnings(null)}
+        onProceed={() => {
+          const opts = pendingWarnings?.opts || {};
+          setPendingWarnings(null);
+          handleExport({ ...opts, skipWarnings: true });
+        }}
+      />
+      <ApiKeysModal
+        open={showApiKeys}
+        onClose={() => setShowApiKeys(false)}
+        config={config}
+        onConfigChange={setConfig}
       />
     </div>
   );

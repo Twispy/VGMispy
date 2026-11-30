@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.3.0 [Offline + GPU]',
+    title: 'VGM Vinyl Creator v1.4.0',
     autoHideMenuBar: true,
   });
 
@@ -797,6 +797,12 @@ ipcMain.handle('offlineExport:cancel', async () => {
 // ─── IPC: Get temp dir path ───
 ipcMain.handle('app:getTempDir', async () => {
   return app.getPath('temp');
+});
+
+// ─── IPC: Reveal exported file in Explorer ───
+ipcMain.handle('shell:showInFolder', async (event, filePath) => {
+  if (filePath) shell.showItemInFolder(filePath);
+  return { success: true };
 });
 
 // ─── IPC: Save thumbnail (PNG) ───
