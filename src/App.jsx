@@ -82,6 +82,9 @@ const DEFAULT_CONFIG = {
   afterHookPositionY: 0.78,
   afterHookFontSize: 44,
   afterHookFont: "'Outfit', sans-serif",
+  afterHookStyle: 'capcut',        // 'capcut' | 'karaoke' | 'bounce' | 'classic'
+  afterHookUppercase: false,
+  afterHookHighlightColor: '',     // empty = follows accentColor
   hookTTS: false,
   hookTTSProvider: 'system',  // 'system' | 'elevenlabs'
   hookTTSRate: 0.9,

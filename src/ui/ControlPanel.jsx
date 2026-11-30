@@ -1303,6 +1303,73 @@ export default function ControlPanel({
                   <Slider accentColor={accent} lbl="Taille" value={config.afterHookFontSize ?? 44} min={20} max={90} step={2} suffix="px"
                     onChange={e => set('afterHookFontSize', parseFloat(e.target.value))} />
                 </div>
+
+                {/* CapCut animation style */}
+                <div>
+                  <div style={labelStyle}>Style d’animation</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+                    {[
+                      { k: 'capcut',  l: '⚡ CapCut Pop'     },
+                      { k: 'karaoke', l: '🟨 Pilule mot'     },
+                      { k: 'bounce',  l: '💥 Pop progressif' },
+                      { k: 'classic', l: '▭ Boîte classique' },
+                    ].map(st => {
+                      const active = (config.afterHookStyle || 'capcut') === st.k;
+                      return (
+                        <button key={st.k} type="button" onClick={() => set('afterHookStyle', st.k)} style={{
+                          padding: '6px 5px', borderRadius: 7, fontSize: 10.5, fontWeight: 600, cursor: 'pointer',
+                          border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
+                          background: active ? `${accent}20` : 'rgba(255,255,255,0.03)',
+                          color: active ? accent : 'rgba(241,240,245,0.6)',
+                        }}>{st.l}</button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <Toggle accentColor={accent} label="Texte en MAJUSCULES" value={Boolean(config.afterHookUppercase)}
+                  onChange={v => set('afterHookUppercase', v)} />
+
+                {/* Active word highlight color */}
+                <div>
+                  <div style={labelStyle}>Couleur du mot actif</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={() => set('afterHookHighlightColor', '')}
+                      style={{
+                        padding: '4px 8px', borderRadius: 6, fontSize: 10, fontWeight: 600, cursor: 'pointer',
+                        border: !config.afterHookHighlightColor ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.1)',
+                        background: !config.afterHookHighlightColor ? `${accent}22` : 'rgba(255,255,255,0.03)',
+                        color: !config.afterHookHighlightColor ? accent : 'rgba(241,240,245,0.55)',
+                      }}
+                    >Accent</button>
+                    {['#facc15', '#22d3ee', '#4ade80', '#f472b6'].map(hex => {
+                      const active = (config.afterHookHighlightColor || '').toLowerCase() === hex;
+                      return (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => set('afterHookHighlightColor', hex)}
+                          title={hex}
+                          style={{
+                            width: 22, height: 22, borderRadius: '50%', background: hex, cursor: 'pointer',
+                            border: active ? '2px solid #ffffff' : '1.5px solid rgba(255,255,255,0.25)',
+                            boxShadow: active ? `0 0 8px ${hex}` : 'none',
+                          }}
+                        />
+                      );
+                    })}
+                    <input
+                      type="color"
+                      title="Couleur personnalisée"
+                      value={toHex6(config.afterHookHighlightColor || accent, accent)}
+                      onChange={e => set('afterHookHighlightColor', e.target.value)}
+                      style={{ ...colorInputStyle, width: 26, height: 24, marginLeft: 'auto' }}
+                    />
+                  </div>
+                </div>
+
                 <select value={config.afterHookFont || "'Outfit', sans-serif"} onChange={e => set('afterHookFont', e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
                   {FONTS.map(f => <option key={f.v} value={f.v}>{f.l}</option>)}
                 </select>

@@ -1751,7 +1751,7 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  // Text overlay AFTER the hook — subtitle style, one line at a time
+  // Dynamic CapCut-style text overlay AFTER the hook (4 styles + active word highlight & bounce)
   function drawHookTextOverlay() {
     if (!config.showHookIntro) return;
     if (!config.afterHookEnabled) return;
@@ -1764,105 +1764,229 @@ export function createRenderer(canvas) {
 
     if (overlayElapsed < 0 || overlayElapsed > overlayDuration) return;
 
-    const lines = (config.afterHookLines || []).filter(l => l && l.trim());
-    if (lines.length === 0) return;
+    const rawLines = (config.afterHookLines || []).map(l => (l || '').trim()).filter(Boolean);
+    if (rawLines.length === 0) return;
+
+    const style = config.afterHookStyle || 'capcut'; // 'capcut' | 'karaoke' | 'bounce' | 'classic'
+    const uppercase = Boolean(config.afterHookUppercase);
+    const lines = uppercase ? rawLines.map(l => l.toUpperCase()) : rawLines;
 
     const font = config.afterHookFont || config.cardFont || "'Outfit', sans-serif";
     const fontColor = config.fontColor || '#ffffff';
     const accent = config.accentColor || '#a78bfa';
+    const highlightColor = config.afterHookHighlightColor || accent;
     const fontSize = config.afterHookFontSize || 44;
-    const padX = 52;
-    const padY = 22;
-    const radius = 14;
-    // Fixed Y near bottom, above info card
     const baseY = H * (config.afterHookPositionY ?? 0.78);
 
-    // Which line is active
-    const sliceSize = 1 / lines.length;
+    // Weight each line's slice proportionally to its word count (min weight 3) for natural reading speed
+    const weights = lines.map(l => Math.max(3, l.split(/\s+/).length));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
     const p = overlayElapsed / overlayDuration;
-    const lineIdx = Math.min(Math.floor(p / sliceSize), lines.length - 1);
+
+    let acc = 0;
+    let lineIdx = lines.length - 1;
+    let sliceStart = 0;
+    let sliceSpan = 1;
+    for (let i = 0; i < lines.length; i++) {
+      const span = weights[i] / totalWeight;
+      if (p <= acc + span || i === lines.length - 1) {
+        lineIdx = i;
+        sliceStart = acc;
+        sliceSpan = span;
+        break;
+      }
+      acc += span;
+    }
+
     const line = lines[lineIdx];
-    const lp = Math.max(0, Math.min(1, (p - lineIdx * sliceSize) / sliceSize));
+    const lp = Math.max(0, Math.min(1, (p - sliceStart) / Math.max(0.001, sliceSpan)));
 
-    // Alpha: quick fade in, hold, quick fade out
-    let alpha;
-    if      (lp < 0.08) alpha = lp / 0.08;
-    else if (lp > 0.88 && lineIdx < lines.length - 1) alpha = (1 - lp) / 0.12;
-    else if (p > 0.92)  alpha = (1 - p) / 0.08;
-    else                alpha = 1;
+    // Smooth entrance & exit alpha + subtle pop-in scale for the whole line
+    let alpha = 1;
+    if (lp < 0.08) alpha = lp / 0.08;
+    else if (lp > 0.90 && lineIdx < lines.length - 1) alpha = (1 - lp) / 0.10;
+    else if (p > 0.94) alpha = (1 - p) / 0.06;
+    alpha = Math.max(0, Math.min(1, alpha));
 
-    // Words appear one by one (no typewriter flicker)
-    const words = line.split(' ');
-    const wordP = Math.max(0, Math.min(1, (lp - 0.05) / 0.45));
-    const wordsToShow = Math.ceil(wordP * words.length);
-    const visible = words.slice(0, wordsToShow).join(' ');
+    const lineEntranceScale = lp < 0.12 ? 0.88 + 0.12 * easeOutBack(lp / 0.12) : 1;
 
-    if (!visible) return;
+    const words = line.split(/\s+/).filter(Boolean);
+    if (words.length === 0) return;
+
+    // Active word progression across [0.06 .. 0.86] of the line duration (leaves brief hold at end)
+    const activePhase = Math.max(0, Math.min(1, (lp - 0.06) / 0.78));
+    const exactWordPos = activePhase * words.length;
+    const activeWordIdx = Math.min(words.length - 1, Math.floor(exactWordPos));
+    const wordLocalP = Math.max(0, Math.min(1, exactWordPos - activeWordIdx)); // 0→1 within active word
 
     ctx.save();
-    ctx.font = `600 ${fontSize}px ${font}`;
+    const fontWeight = style === 'classic' ? 700 : 900;
+    ctx.font = `${fontWeight} ${fontSize}px ${font}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
 
-    // Word-wrap visible text
+    // Pre-wrap the FULL line once so words never jump lines mid-sentence
     const maxTextW = W - 120;
-    const visibleWords = visible.split(' ');
-    const wrappedLines = [];
-    let curLine = '';
-    for (const w of visibleWords) {
-      const test = curLine ? `${curLine} ${w}` : w;
-      if (ctx.measureText(test).width > maxTextW && curLine) {
-        wrappedLines.push(curLine);
-        curLine = w;
+    const spaceW = ctx.measureText(' ').width;
+    const wrappedRows = []; // Array of Array<{ text, idx, w }>
+    let currentRow = [];
+    let currentRowW = 0;
+
+    words.forEach((word, idx) => {
+      const ww = ctx.measureText(word).width;
+      const addW = currentRow.length === 0 ? ww : spaceW + ww;
+      if (currentRow.length > 0 && currentRowW + addW > maxTextW) {
+        wrappedRows.push({ words: currentRow, totalW: currentRowW });
+        currentRow = [{ text: word, idx, w: ww }];
+        currentRowW = ww;
       } else {
-        curLine = test;
+        currentRow.push({ text: word, idx, w: ww });
+        currentRowW += addW;
       }
-    }
-    if (curLine) wrappedLines.push(curLine);
-
-    const lineH = fontSize * 1.35;
-    const maxLineW = Math.max(...wrappedLines.map(l => ctx.measureText(l).width));
-    const badgeW = Math.min(maxLineW + padX * 2, W - 40);
-    const badgeH = wrappedLines.length * lineH + padY * 2;
-    const badgeX = CX - badgeW / 2;
-    const badgeY = baseY - badgeH / 2;
-
-    // Pill background
-    ctx.globalAlpha = alpha * 0.88;
-    ctx.fillStyle = 'rgba(0,0,0,0.78)';
-    ctx.beginPath();
-    ctx.roundRect(badgeX, badgeY, badgeW, badgeH, radius);
-    ctx.fill();
-
-    // Accent border
-    ctx.globalAlpha = alpha;
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.roundRect(badgeX, badgeY, badgeW, badgeH, radius);
-    ctx.stroke();
-
-    // Text lines
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = fontColor;
-    ctx.shadowColor = accent;
-    ctx.shadowBlur = 10;
-    const textStartY = baseY - (wrappedLines.length - 1) * lineH / 2;
-    wrappedLines.forEach((l, i) => {
-      ctx.fillText(l, CX, textStartY + i * lineH);
     });
-    ctx.shadowBlur = 0;
+    if (currentRow.length > 0) wrappedRows.push({ words: currentRow, totalW: currentRowW });
 
-    // Progress dots (which line we're on)
+    const lineH = fontSize * 1.36;
+    const maxLineW = Math.max(...wrappedRows.map(r => r.totalW));
+    const totalTextH = wrappedRows.length * lineH;
+
+    // Apply entrance bounce centered on baseY
+    ctx.translate(CX, baseY);
+    ctx.scale(lineEntranceScale, lineEntranceScale);
+    ctx.translate(-CX, -baseY);
+
+    // Optional background pill for 'classic' style
+    let dotsAnchorBottomY = baseY + totalTextH / 2 + 16;
+    if (style === 'classic') {
+      const padX = 48;
+      const padY = 20;
+      const radius = 14;
+      const badgeW = Math.min(maxLineW + padX * 2, W - 40);
+      const badgeH = totalTextH + padY * 2;
+      const badgeX = CX - badgeW / 2;
+      const badgeY = baseY - badgeH / 2;
+      dotsAnchorBottomY = badgeY + badgeH + 16;
+
+      ctx.globalAlpha = alpha * 0.88;
+      ctx.fillStyle = 'rgba(0,0,0,0.78)';
+      ctx.beginPath();
+      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, radius);
+      ctx.fill();
+
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, radius);
+      ctx.stroke();
+    }
+
+    // Draw words row by row with per-word CapCut highlight & spring bounce
+    const textStartY = baseY - ((wrappedRows.length - 1) * lineH) / 2;
+    const strokeW = Math.max(6, Math.round(fontSize * 0.20));
+
+    wrappedRows.forEach((row, rowIdx) => {
+      const rowY = textStartY + rowIdx * lineH;
+      let cursorX = CX - row.totalW / 2;
+
+      row.words.forEach((wObj) => {
+        const wordCenterX = cursorX + wObj.w / 2;
+        cursorX += wObj.w + spaceW;
+
+        const isActive = wObj.idx === activeWordIdx;
+        const isPast = wObj.idx < activeWordIdx;
+        const isFuture = wObj.idx > activeWordIdx;
+
+        // In 'bounce' (progressive) mode, future words are hidden until their turn
+        if (style === 'bounce' && isFuture) return;
+
+        // Elastic pop curve on the active word (peaks early, settles smoothly)
+        const popT = isActive ? Math.min(1, wordLocalP / 0.32) : 1;
+        let wordScale = 1;
+        let wordOffsetY = 0;
+
+        if (isActive) {
+          if (style === 'bounce') {
+            wordScale = 0.55 + 0.45 * easeOutBack(popT);
+            wordOffsetY = (1 - easeOutCubic(popT)) * 14;
+          } else {
+            // Subtle energetic CapCut punch: 1.0 → 1.16 → 1.06
+            const punch = popT < 0.5 ? (popT / 0.5) : 1 - ((popT - 0.5) / 0.5) * 0.55;
+            wordScale = 1 + 0.16 * punch;
+            wordOffsetY = -5 * punch;
+          }
+        }
+
+        ctx.save();
+        ctx.translate(wordCenterX, rowY + wordOffsetY);
+        ctx.scale(wordScale, wordScale);
+
+        if (style === 'karaoke' && isActive) {
+          // CapCut "Highlight Box": vibrant rounded pill behind the active word
+          const pillPadX = Math.round(fontSize * 0.24);
+          const pillPadY = Math.round(fontSize * 0.16);
+          const pw = wObj.w + pillPadX * 2;
+          const ph = fontSize + pillPadY * 2;
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = highlightColor;
+          ctx.shadowColor = highlightColor;
+          ctx.shadowBlur = 18;
+          ctx.beginPath();
+          ctx.roundRect(-pw / 2, -ph / 2, pw, ph, Math.round(fontSize * 0.24));
+          ctx.fill();
+          ctx.shadowBlur = 0;
+
+          // High-contrast dark ink on bright highlight pill (or white if dark)
+          const { r, g, b } = hexToRgb(highlightColor);
+          const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          ctx.fillStyle = lum > 0.58 ? '#0a0a12' : '#ffffff';
+          ctx.fillText(wObj.text, 0, 1);
+          ctx.restore();
+          return;
+        }
+
+        // Opacity: gently dim upcoming words in capcut/karaoke so the eye tracks naturally
+        const wordAlpha = isFuture && style !== 'classic' ? alpha * 0.48 : alpha;
+        ctx.globalAlpha = wordAlpha;
+
+        if (style !== 'classic') {
+          // Thick rounded black outline + crisp drop shadow for TikTok/Shorts legibility over any video
+          ctx.shadowColor = 'rgba(0,0,0,0.85)';
+          ctx.shadowBlur = 14;
+          ctx.shadowOffsetY = 4;
+          ctx.strokeStyle = 'rgba(0,0,0,0.95)';
+          ctx.lineWidth = strokeW;
+          ctx.strokeText(wObj.text, 0, 0);
+          ctx.shadowOffsetY = 0;
+          ctx.shadowBlur = 0;
+        }
+
+        if (isActive) {
+          ctx.fillStyle = highlightColor;
+          ctx.shadowColor = highlightColor;
+          ctx.shadowBlur = style === 'classic' ? 14 : 18;
+        } else {
+          ctx.fillStyle = isPast || style === 'classic' ? fontColor : '#ffffff';
+          ctx.shadowColor = style === 'classic' ? accent : 'transparent';
+          ctx.shadowBlur = style === 'classic' ? 8 : 0;
+        }
+        ctx.fillText(wObj.text, 0, 0);
+        ctx.restore();
+      });
+    });
+
+    // Progress dots (which anecdote line we're on)
     if (lines.length > 1) {
       const dotR = 5;
       const dotGap = 18;
       const dotsW = lines.length * dotGap - (dotGap - dotR * 2);
       let dotX = CX - dotsW / 2 + dotR;
-      const dotY = badgeY + badgeH + 16;
+      const dotY = dotsAnchorBottomY;
       lines.forEach((_, i) => {
-        ctx.globalAlpha = alpha * (i === lineIdx ? 1 : 0.3);
-        ctx.fillStyle = i === lineIdx ? accent : fontColor;
+        ctx.globalAlpha = alpha * (i === lineIdx ? 1 : 0.35);
+        ctx.fillStyle = i === lineIdx ? highlightColor : fontColor;
         ctx.beginPath();
         ctx.arc(dotX, dotY, dotR, 0, Math.PI * 2);
         ctx.fill();
