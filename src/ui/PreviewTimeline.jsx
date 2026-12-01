@@ -16,6 +16,7 @@ export default function PreviewTimeline({
   const timing      = getEffectiveExportDuration(config, audioDuration);
   const exportStart = timing.exportStart;
   const exportDur   = timing.effectiveDuration;
+  const exportEnd   = exportStart + exportDur;
 
   const trackRef    = useRef(null);
   const draggingRef = useRef(null); // { key, onMove }

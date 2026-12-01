@@ -376,9 +376,9 @@ export default function App() {
           }
           // Update timeline cursor
           const cfg = configRef.current;
-          const expStart = cfg.exportStart || 0;
-          const expEnd   = cfg.exportEnd   || dur;
-          const expDur   = Math.max(1, expEnd - expStart);
+          const tlTiming = getEffectiveExportDuration(cfg, dur);
+          const expStart = tlTiming.exportStart;
+          const expDur   = tlTiming.effectiveDuration;
           const tlPct    = Math.max(0, Math.min(100, ((ct - expStart) / expDur) * 100));
           if (timelineCursorRef.current) timelineCursorRef.current.style.left = tlPct + '%';
           if (timelineTimeRef.current) {

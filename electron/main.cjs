@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.6.0',
+    title: 'VGM Vinyl Creator v1.6.1',
     autoHideMenuBar: true,
   });
 
