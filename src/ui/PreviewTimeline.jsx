@@ -8,12 +8,12 @@ import { getEffectiveExportDuration } from '../engine/timelineUtils';
  * - Clic sur la piste = seek
  */
 export default function PreviewTimeline({
-  config, audioDuration, accentColor,
+  config, audioDuration, ttsSync, accentColor,
   cursorRef, timeRef,
   onSeek, onConfigChange,
 }) {
   const accent      = accentColor || '#a78bfa';
-  const timing      = getEffectiveExportDuration(config, audioDuration);
+  const timing      = getEffectiveExportDuration(config, audioDuration, ttsSync);
   const exportStart = timing.exportStart;
   const exportDur   = timing.effectiveDuration;
   const exportEnd   = exportStart + exportDur;

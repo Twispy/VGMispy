@@ -4,7 +4,7 @@
 // This canvas IS the export target — what you see is what you get.
 // ═══════════════════════════════════════════════════════════════
 
-import { getSubtitleTiming, getEffectiveExportDuration } from './timelineUtils';
+import { getSubtitleTiming, getEffectiveExportDuration, isVoiceSyncActive } from './timelineUtils';
 
 const W = 1080;
 const H = 1920;
@@ -38,6 +38,8 @@ export function createRenderer(canvas) {
   let bgType = 'none'; // 'none' | 'image' | 'video'
   let gameplayVideo = null; // gameplay footage for corner window
   let brollMediaMap = {};   // { [insertId]: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement }
+  let ttsSync = null;       // ElevenLabs parsed word-level alignment
+  let ttsAudioEl = null;    // Live preview HTMLAudioElement for sample-accurate zero-drift voice sync
 
   // Offscreen canvases for blur & caching
   const bgOffscreen = document.createElement('canvas');
@@ -216,6 +218,14 @@ export function createRenderer(canvas) {
 
   function setBrollMedia(map) {
     brollMediaMap = map || {};
+  }
+
+  function setTtsSync(sync) {
+    ttsSync = sync || null;
+  }
+
+  function setTtsAudioElement(el) {
+    ttsAudioEl = el || null;
   }
 
   function startFadeIn(durationSec = FADE_DURATION) {
@@ -2373,23 +2383,18 @@ export function createRenderer(canvas) {
   }
 
   // Dynamic CapCut-style text overlay (works with OR without Hook Intro!)
-  // Includes accelerated word speed (default 1.25×) & anti-cut end padding (default 1.35s)
+  // Supports exact ElevenLabs word-level timestamp sync when active,
+  // or accelerated word speed (default 1.25×) + anti-cut end padding (default 1.35s).
   function drawHookTextOverlay() {
     if (!config.afterHookEnabled) return;
     if (!isPlaying || startTime === null) return;
 
-    const sub = getSubtitleTiming(config);
+    const voiceSynced = isVoiceSyncActive(config, ttsSync);
+    const sub = getSubtitleTiming(config, voiceSynced ? ttsSync : null);
     if (!sub.enabled) return;
-
-    const elapsed = time - startTime;
-    const overlayElapsed = elapsed - sub.start;
-
-    if (overlayElapsed < 0 || overlayElapsed > sub.totalVisibleDur) return;
 
     const style = config.afterHookStyle || 'capcut'; // 'capcut' | 'karaoke' | 'bounce' | 'classic'
     const uppercase = Boolean(config.afterHookUppercase);
-    const lines = uppercase ? sub.lines.map(l => l.toUpperCase()) : sub.lines;
-
     const font = config.afterHookFont || config.cardFont || "'Outfit', sans-serif";
     const fontColor = config.fontColor || '#ffffff';
     const accent = config.accentColor || '#a78bfa';
@@ -2397,50 +2402,114 @@ export function createRenderer(canvas) {
     const fontSize = config.afterHookFontSize || 44;
     const baseY = H * (config.afterHookPositionY ?? 0.78);
 
-    // Weight each line's slice proportionally to its word count (min weight 3) for natural reading speed
-    const weights = lines.map(l => Math.max(3, l.split(/\s+/).length));
-    const totalWeight = weights.reduce((a, b) => a + b, 0);
-
-    const inEndPadding = overlayElapsed > sub.speakSpan;
-    const p = Math.min(1, overlayElapsed / Math.max(0.1, sub.speakSpan));
-
-    let acc = 0;
-    let lineIdx = lines.length - 1;
-    let sliceStart = 0;
-    let sliceSpan = 1;
-    for (let i = 0; i < lines.length; i++) {
-      const span = weights[i] / totalWeight;
-      if (p <= acc + span || i === lines.length - 1) {
-        lineIdx = i;
-        sliceStart = acc;
-        sliceSpan = span;
-        break;
-      }
-      acc += span;
-    }
-
-    const line = lines[lineIdx];
-    const lp = inEndPadding ? 1 : Math.max(0, Math.min(1, (p - sliceStart) / Math.max(0.001, sliceSpan)));
-
-    // Smooth entrance & exit alpha (holds cleanly through endPadding, fades gently in final 0.25s)
-    const fadeOutTail = Math.min(0.25, Math.max(0.12, sub.endPadding * 0.3));
-    const timeRemaining = sub.totalVisibleDur - overlayElapsed;
+    let lines;
+    let lineIdx = 0;
+    let words = [];
+    let activeWordIdx = 0;
+    let wordLocalP = 1;
     let alpha = 1;
-    if (lp < 0.08 && !inEndPadding) alpha = lp / 0.08;
-    else if (lp > 0.90 && lineIdx < lines.length - 1) alpha = (1 - lp) / 0.10;
-    else if (timeRemaining < fadeOutTail) alpha = timeRemaining / fadeOutTail;
-    alpha = Math.max(0, Math.min(1, alpha));
+    let lineEntranceScale = 1;
 
-    const lineEntranceScale = (!inEndPadding && lp < 0.12) ? 0.88 + 0.12 * easeOutBack(lp / 0.12) : 1;
+    if (voiceSynced) {
+      // ── EXACT ELEVENLABS WORD-LEVEL TIMESTAMP SYNC ──
+      // In live preview, lock directly to the playing ElevenLabs audio clock for 0ms drift!
+      const liveVoiceReady = !offlineMode && ttsAudioEl && !ttsAudioEl.paused && !ttsAudioEl.ended && Number.isFinite(ttsAudioEl.currentTime);
+      const tNow = liveVoiceReady
+        ? (ttsSync.delaySec + ttsAudioEl.currentTime)
+        : (time - startTime);
 
-    const words = line.split(/\s+/).filter(Boolean);
-    if (words.length === 0) return;
+      const visibleStart = Math.max(0, ttsSync.subStart - 0.08);
+      const visibleEnd = ttsSync.subEnd + sub.endPadding;
+      if (tNow < visibleStart || tNow > visibleEnd) return;
 
-    // Word-by-word highlight runs briskly across the line; during endPadding the last word stays fully resolved
-    const activePhase = inEndPadding ? 1 : Math.max(0, Math.min(1, (lp - 0.04) / 0.90));
-    const exactWordPos = activePhase * words.length;
-    const activeWordIdx = Math.min(words.length - 1, Math.floor(exactWordPos));
-    const wordLocalP = inEndPadding ? 1 : Math.max(0, Math.min(1, exactWordPos - activeWordIdx));
+      const alignedLines = ttsSync.subLines;
+      lines = alignedLines.map(l => uppercase ? l.text.toUpperCase() : l.text);
+
+      // Active line = last line whose start <= tNow + 0.04 (keeps line visible cleanly across pauses)
+      lineIdx = 0;
+      for (let i = 0; i < alignedLines.length; i++) {
+        if (tNow + 0.04 >= alignedLines[i].start) lineIdx = i;
+        else break;
+      }
+
+      const curLine = alignedLines[lineIdx];
+      const alignedWords = curLine.words || [];
+      words = alignedWords.map(w => uppercase ? w.text.toUpperCase() : w.text);
+      if (words.length === 0) return;
+
+      const inEndPadding = tNow > ttsSync.subEnd;
+      if (inEndPadding) {
+        activeWordIdx = words.length - 1;
+        wordLocalP = 1;
+      } else {
+        activeWordIdx = 0;
+        for (let i = 0; i < alignedWords.length; i++) {
+          if (tNow + 0.02 >= alignedWords[i].start) activeWordIdx = i;
+          else break;
+        }
+        const aw = alignedWords[activeWordIdx];
+        wordLocalP = Math.max(0, Math.min(1, (tNow - aw.start) / Math.max(0.05, aw.end - aw.start)));
+      }
+
+      // Smooth line entrance & tail fade-out
+      const sinceLineStart = Math.max(0, tNow - curLine.start);
+      const timeRemaining = visibleEnd - tNow;
+      const fadeOutTail = Math.min(0.25, Math.max(0.12, sub.endPadding * 0.3));
+      if (sinceLineStart < 0.08) alpha = sinceLineStart / 0.08;
+      else if (timeRemaining < fadeOutTail) alpha = timeRemaining / fadeOutTail;
+      alpha = Math.max(0, Math.min(1, alpha));
+      lineEntranceScale = sinceLineStart < 0.12
+        ? 0.88 + 0.12 * easeOutBack(sinceLineStart / 0.12)
+        : 1;
+    } else {
+      // ── TEXT-ONLY / UNSYNCED TIMING (accelerated speed + end padding) ──
+      const elapsed = time - startTime;
+      const overlayElapsed = elapsed - sub.start;
+      if (overlayElapsed < 0 || overlayElapsed > sub.totalVisibleDur) return;
+
+      lines = uppercase ? sub.lines.map(l => l.toUpperCase()) : sub.lines;
+
+      const weights = lines.map(l => Math.max(3, l.split(/\s+/).length));
+      const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+      const inEndPadding = overlayElapsed > sub.speakSpan;
+      const p = Math.min(1, overlayElapsed / Math.max(0.1, sub.speakSpan));
+
+      let acc = 0;
+      lineIdx = lines.length - 1;
+      let sliceStart = 0;
+      let sliceSpan = 1;
+      for (let i = 0; i < lines.length; i++) {
+        const span = weights[i] / totalWeight;
+        if (p <= acc + span || i === lines.length - 1) {
+          lineIdx = i;
+          sliceStart = acc;
+          sliceSpan = span;
+          break;
+        }
+        acc += span;
+      }
+
+      const line = lines[lineIdx];
+      const lp = inEndPadding ? 1 : Math.max(0, Math.min(1, (p - sliceStart) / Math.max(0.001, sliceSpan)));
+
+      const fadeOutTail = Math.min(0.25, Math.max(0.12, sub.endPadding * 0.3));
+      const timeRemaining = sub.totalVisibleDur - overlayElapsed;
+      if (lp < 0.08 && !inEndPadding) alpha = lp / 0.08;
+      else if (lp > 0.90 && lineIdx < lines.length - 1) alpha = (1 - lp) / 0.10;
+      else if (timeRemaining < fadeOutTail) alpha = timeRemaining / fadeOutTail;
+      alpha = Math.max(0, Math.min(1, alpha));
+
+      lineEntranceScale = (!inEndPadding && lp < 0.12) ? 0.88 + 0.12 * easeOutBack(lp / 0.12) : 1;
+
+      words = line.split(/\s+/).filter(Boolean);
+      if (words.length === 0) return;
+
+      const activePhase = inEndPadding ? 1 : Math.max(0, Math.min(1, (lp - 0.04) / 0.90));
+      const exactWordPos = activePhase * words.length;
+      activeWordIdx = Math.min(words.length - 1, Math.floor(exactWordPos));
+      wordLocalP = inEndPadding ? 1 : Math.max(0, Math.min(1, exactWordPos - activeWordIdx));
+    }
 
     ctx.save();
     const fontWeight = style === 'classic' ? 700 : 900;
@@ -2624,7 +2693,7 @@ export function createRenderer(canvas) {
   // FINAL QUESTION / CTA BLOCK (last 2s of video)
   // ══════════════════════════════════════════
   function drawOutroCTA() {
-    const timing = getEffectiveExportDuration(config, audioDuration);
+    const timing = getEffectiveExportDuration(config, audioDuration, ttsSync);
     if (!timing.hasCta) return;
     if (!isPlaying || startTime === null) return;
 
@@ -3261,6 +3330,8 @@ export function createRenderer(canvas) {
     setBackgroundVideo,
     setWatermark,
     setBrollMedia,
+    setTtsSync,
+    setTtsAudioElement,
     startFadeIn,
     startFadeOut,
     resetFade,

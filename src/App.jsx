@@ -15,6 +15,7 @@ import { generateMetadata, formatMetadataText } from './engine/metadataGenerator
 import { generateHooks } from './engine/hookGenerator';
 import { extractPaletteFromSrc, buildPaletteFromAccent } from './engine/paletteExtractor';
 import { getSubtitleTiming, getEffectiveExportDuration } from './engine/timelineUtils';
+import { base64ToBlob, buildTtsSegments, parseElevenLabsAlignment } from './engine/ttsAlignment';
 
 // ── Turns an Anthropic SDK error into a short, user-facing French message ──
 function describeAnthropicError(e) {
@@ -102,6 +103,7 @@ const DEFAULT_CONFIG = {
   hookTTS: false,
   hookTTSProvider: 'elevenlabs',   // 'system' | 'elevenlabs'
   ttsScope: 'hook',                // 'hook' | 'subtitles' | 'both'
+  syncSubtitlesToVoice: true,      // word-level sync using ElevenLabs /with-timestamps
   autoDucking: true,               // FFmpeg sidechaincompress auto-ducking (-12 to -15 dB)
   duckingDb: -14,
   hookTTSRate: 0.9,
@@ -210,9 +212,11 @@ export default function App() {
   const [canvasEditMode, setCanvasEditMode] = useState(true);
   const [canvasDisplaySize, setCanvasDisplaySize] = useState({ w: 0, h: 0 });
   const hookVoiceRef = useRef(null);       // HTMLAudioElement for ElevenLabs hook audio
-  const hookVoiceCacheRef = useRef(null);  // { key, url } – avoid regenerating same audio
+  const hookVoiceCacheRef = useRef(null);  // { key, url, rawAlignment, segments } – avoid regenerating same audio
   const triggerHookTTSRef = useRef(null);  // callable from rAF loop for loop-triggered TTS
   const [hookTTSError, setHookTTSError] = useState('');
+  const [ttsSync, setTtsSync] = useState(null);
+  const ttsSyncRef = useRef(null);
 
   // Refs
   const canvasContainerRef = useRef(null);
@@ -376,7 +380,7 @@ export default function App() {
           }
           // Update timeline cursor
           const cfg = configRef.current;
-          const tlTiming = getEffectiveExportDuration(cfg, dur);
+          const tlTiming = getEffectiveExportDuration(cfg, dur, ttsSyncRef.current);
           const expStart = tlTiming.exportStart;
           const expDur   = tlTiming.effectiveDuration;
           const tlPct    = Math.max(0, Math.min(100, ((ct - expStart) / expDur) * 100));
@@ -419,7 +423,7 @@ export default function App() {
 
       // Preview loop: jump back to exportStart when reaching effective export end (disabled during export)
       if (!isExportingRef.current && loopPreviewRef.current && audioRef.current && !isNaN(audioRef.current.duration)) {
-        const timing = getEffectiveExportDuration(configRef.current, audioRef.current.duration);
+        const timing = getEffectiveExportDuration(configRef.current, audioRef.current.duration, ttsSyncRef.current);
         const start = timing.exportStart;
         const end = start + timing.effectiveDuration;
         if (end > start && audioRef.current.currentTime >= end) {
@@ -615,41 +619,60 @@ export default function App() {
     reader.readAsArrayBuffer(file);
   }), []);
 
-  const getTtsScriptInfo = useCallback((cfg) => {
-    const scope = cfg.ttsScope || 'hook';
-    const sub = getSubtitleTiming(cfg);
-    const hookTxt = (cfg.hookText || '').trim();
-    const subTxt = sub.lines.join('. ');
-
-    if (scope === 'subtitles') {
-      return { text: subTxt, delaySec: sub.start };
-    }
-    if (scope === 'both') {
-      const parts = [];
-      if (cfg.showHookIntro && hookTxt) parts.push(hookTxt);
-      if (subTxt) parts.push(subTxt);
-      return { text: parts.join(' ... '), delaySec: cfg.showHookIntro ? 0 : sub.start };
-    }
-    // Default 'hook'
-    return { text: hookTxt || 'You forgot this masterpiece...', delaySec: 0 };
+  const applyTtsSync = useCallback((sync) => {
+    ttsSyncRef.current = sync || null;
+    setTtsSync(sync || null);
+    rendererRef.current?.setTtsSync?.(sync || null);
   }, []);
+
+  const getTtsScriptInfo = useCallback((cfg) => {
+    const rawSubLines = (cfg.afterHookLines || []).map(l => (l || '').trim()).filter(Boolean);
+    const subTiming = getSubtitleTiming(cfg, null);
+    return buildTtsSegments(cfg, rawSubLines, subTiming.start);
+  }, []);
+
+  // Re-shift cached ElevenLabs timestamps instantly when timing changes (0 API credits!),
+  // or clear stale sync if the spoken script/voice changed.
+  useEffect(() => {
+    const cache = hookVoiceCacheRef.current;
+    if (!cache) return;
+    const key = (config.elevenLabsKey || '').trim();
+    const { text, segments, delaySec } = getTtsScriptInfo(config);
+    const curKey = `${key}|${config.hookTTSVoiceId}|${text}|${config.hookTTSStability}|${config.hookTTSSimilarity}`;
+    if (cache.key === curKey && cache.rawAlignment) {
+      const shifted = parseElevenLabsAlignment(cache.rawAlignment, segments, delaySec);
+      applyTtsSync(shifted);
+    } else if (ttsSyncRef.current) {
+      applyTtsSync(null);
+    }
+  }, [
+    config.elevenLabsKey, config.hookTTSVoiceId, config.hookTTSStability, config.hookTTSSimilarity,
+    config.ttsScope, config.hookText, config.afterHookLines, config.showHookIntro,
+    config.afterHookAutoStart, config.afterHookStart, config.hookDuration,
+    getTtsScriptInfo, applyTtsSync,
+  ]);
 
   const generateElevenLabsVoice = useCallback(async (cfgOverride = null) => {
     const cfg = cfgOverride || configRef.current;
     const key = (cfg.elevenLabsKey || '').trim();
     if (!key || !cfg.hookTTSVoiceId) return null;
 
-    const { text } = getTtsScriptInfo(cfg);
+    const { text, segments, delaySec } = getTtsScriptInfo(cfg);
     if (!text) return null;
     const cacheKey = `${key}|${cfg.hookTTSVoiceId}|${text}|${cfg.hookTTSStability}|${cfg.hookTTSSimilarity}`;
 
     if (hookVoiceCacheRef.current?.key === cacheKey) {
+      if (hookVoiceCacheRef.current.rawAlignment) {
+        const shifted = parseElevenLabsAlignment(hookVoiceCacheRef.current.rawAlignment, segments, delaySec);
+        applyTtsSync(shifted);
+      }
       return hookVoiceCacheRef.current.url;
     }
 
     setHookTTSError('');
     try {
-      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${cfg.hookTTSVoiceId}`, {
+      // Use ElevenLabs /with-timestamps to get exact character/word timing alongside the MP3!
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${cfg.hookTTSVoiceId}/with-timestamps`, {
         method: 'POST',
         headers: { 'xi-api-key': key, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -662,25 +685,32 @@ export default function App() {
         }),
       });
       if (!res.ok) {
-        // ElevenLabs returns a JSON body with { detail: { message, status } } explaining the 4xx/5xx
         let detail = '';
         try { detail = (await res.json())?.detail?.message || ''; } catch (_) { /* not JSON */ }
         throw new Error(`ElevenLabs ${res.status}${detail ? ' — ' + detail : ''}`);
       }
-      const blob = await res.blob();
+      const data = await res.json();
+      if (!data?.audio_base64) {
+        throw new Error('Réponse ElevenLabs invalide (audio_base64 manquant)');
+      }
+      const blob = base64ToBlob(data.audio_base64, 'audio/mpeg');
+      const rawAlignment = data.alignment || data.normalized_alignment || null;
+      const parsedSync = rawAlignment ? parseElevenLabsAlignment(rawAlignment, segments, delaySec) : null;
+
       if (hookVoiceCacheRef.current?.url) URL.revokeObjectURL(hookVoiceCacheRef.current.url);
       const url = URL.createObjectURL(blob);
-      hookVoiceCacheRef.current = { key: cacheKey, url };
+      hookVoiceCacheRef.current = { key: cacheKey, url, rawAlignment, segments };
+      applyTtsSync(parsedSync);
       return url;
     } catch (e) {
       console.error('ElevenLabs TTS error:', e);
       setHookTTSError(e.message || 'Erreur ElevenLabs inconnue');
       return null;
     }
-  }, [getTtsScriptInfo]);
+  }, [getTtsScriptInfo, applyTtsSync]);
 
   // Shared TTS trigger — used by togglePlay AND loop detection
-  const playHookTTS = useCallback(() => {
+  const playHookTTS = useCallback((preloadedUrl = null) => {
     const cfg = configRef.current;
     clearTimeout(ttsDelayTimerRef.current);
     if (!cfg.hookTTS) return;
@@ -696,16 +726,20 @@ export default function App() {
     const startSpeaking = () => {
       if (!audioRef.current || audioRef.current.paused) return;
       if (cfg.hookTTSProvider === 'elevenlabs' && cfg.elevenLabsKey && cfg.hookTTSVoiceId) {
-        generateElevenLabsVoice(cfg).then(url => {
+        const launchUrl = (url) => {
           if (!url || !audioRef.current || audioRef.current.paused) return;
           if (!hookVoiceRef.current) hookVoiceRef.current = new Audio();
           hookVoiceRef.current.src = url;
-          analyzerRef.current.duckGain(duckLin, 0.15);
+          hookVoiceRef.current.currentTime = 0;
+          rendererRef.current?.setTtsAudioElement?.(hookVoiceRef.current);
+          analyzerRef.current.duckGain(duckLin, 0.12);
           hookVoiceRef.current.play().catch(() => {});
           hookVoiceRef.current.addEventListener('ended', () => {
             analyzerRef.current.duckGain(1.0, 0.3);
           }, { once: true });
-        });
+        };
+        if (preloadedUrl) launchUrl(preloadedUrl);
+        else generateElevenLabsVoice(cfg).then(launchUrl);
       } else {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
@@ -731,33 +765,43 @@ export default function App() {
   // Keep ref in sync so rAF loop can call it without stale closure
   useEffect(() => { triggerHookTTSRef.current = playHookTTS; }, [playHookTTS]);
 
-  const togglePlay = useCallback(() => {
+  const togglePlay = useCallback(async () => {
     const audio = audioRef.current;
     if (!audio) return;
 
     analyzerRef.current.resume();
 
     if (audio.paused) {
+      // Pre-fetch ElevenLabs voice + word timestamps BEFORE starting playback
+      // so music, voice, and CapCut subtitles launch on the exact same millisecond!
+      const cfg = configRef.current;
+      let preloadedUrl = null;
+      const scope = cfg.ttsScope || 'hook';
+      const needsEl = cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs' && cfg.elevenLabsKey && cfg.hookTTSVoiceId && (scope !== 'hook' || cfg.showHookIntro);
+      if (needsEl) {
+        preloadedUrl = await generateElevenLabsVoice(cfg);
+      }
       analyzerRef.current.resetFades();
       analyzerRef.current.duckGain(1.0, 0.05);
       rendererRef.current?.resetFade();
       rendererRef.current?.resetHookIntro();
       audio.play().then(() => {
         setIsPlaying(true);
-        playHookTTS();
+        playHookTTS(preloadedUrl);
       }).catch(console.error);
     } else {
       clearTimeout(ttsDelayTimerRef.current);
       audio.pause();
       window.speechSynthesis.cancel();
       hookVoiceRef.current?.pause();
+      rendererRef.current?.setTtsAudioElement?.(null);
       Object.values(brollMediaRef.current).forEach(m => {
         if (m && typeof m.pause === 'function') m.pause();
       });
       analyzerRef.current.duckGain(1.0);
       setIsPlaying(false);
     }
-  }, [playHookTTS]);
+  }, [playHookTTS, generateElevenLabsVoice]);
 
   // ══════════════════════════════════════════
   // B-ROLL VISUAL INSERTS (Image / Video)
@@ -1199,6 +1243,7 @@ export default function App() {
 
       let ttsBlobUrl = null;
       let ttsDelaySec = 0;
+      let exportTtsSync = null;
       const scope = cfg.ttsScope || 'hook';
       const ttsActive = cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs' && (scope !== 'hook' || cfg.showHookIntro);
       if (ttsActive) {
@@ -1206,6 +1251,7 @@ export default function App() {
         if (scriptInfo.text) {
           ttsBlobUrl = await generateElevenLabsVoice(cfg);
           ttsDelaySec = scriptInfo.delaySec || 0;
+          exportTtsSync = ttsSyncRef.current;
         }
       }
 
@@ -1223,6 +1269,7 @@ export default function App() {
         brollMedia: brollMediaRef.current,
         ttsBlobUrl,
         ttsDelaySec,
+        ttsSync: exportTtsSync,
         outputPath: opts.outputPath || null,
       }, {
         onProgress: (p) => setExportProgress(p),
@@ -2344,6 +2391,7 @@ export default function App() {
             <PreviewTimeline
               config={config}
               audioDuration={audioDuration}
+              ttsSync={ttsSync}
               accentColor={config.accentColor}
               cursorRef={timelineCursorRef}
               timeRef={timelineTimeRef}
@@ -2557,6 +2605,7 @@ export default function App() {
         onOpenApiKeys={() => setShowApiKeys(true)}
         onGenerateElevenLabs={generateElevenLabsVoice}
         hookTTSError={hookTTSError}
+        ttsSync={ttsSync}
         onAddBroll={handleAddBroll}
         onUpdateBroll={handleUpdateBroll}
         onRemoveBroll={handleRemoveBroll}

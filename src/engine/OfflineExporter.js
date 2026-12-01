@@ -68,6 +68,7 @@ export function createOfflineExporter() {
       brollMedia = {},
       ttsBlobUrl = null,
       ttsDelaySec = 0,
+      ttsSync = null,
       outputPath: presetOutputPath = null,
     } = params;
 
@@ -88,7 +89,7 @@ export function createOfflineExporter() {
     const quality = config.exportQuality || 'high';
     const encoder = config.exportEncoder || 'auto';
     const fps = 60;
-    const timing = getEffectiveExportDuration(config, audioDuration);
+    const timing = getEffectiveExportDuration(config, audioDuration, ttsSync);
     const startTime = timing.exportStart;
     const duration = timing.effectiveDuration;
     const totalFrames = Math.max(1, Math.round(duration * fps));
@@ -328,6 +329,8 @@ export function createOfflineExporter() {
 
       // 7. Enter deterministic offline rendering mode (sets isPlaying = true internally)
       renderer.setConfig(config);
+      if (renderer.setTtsSync) renderer.setTtsSync(ttsSync);
+      if (renderer.setTtsAudioElement) renderer.setTtsAudioElement(null);
       renderer.beginOfflineExport();
       offlineStarted = true;
       if (fadeIn > 0) renderer.startFadeIn(fadeIn);

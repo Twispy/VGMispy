@@ -378,7 +378,7 @@ export default function ControlPanel({
   getCurrentAudioTime,
   onSaveProject, onLoadProject, recentProjects, onLoadFromPath,
   onOpenApiKeys,
-  onGenerateElevenLabs, hookTTSError,
+  onGenerateElevenLabs, hookTTSError, ttsSync,
   onAddBroll, onUpdateBroll, onRemoveBroll,
   onGenerateAnecdotes, anecdotesLoading, anecdotesError,
   onGenerateMetadata, metadataLoading, metadataError, metadataResult, onSaveMetadata, onCopyMetadata,
@@ -451,8 +451,9 @@ export default function ControlPanel({
     config.anthropicApiKey
   );
 
-  const exportTiming = getEffectiveExportDuration(config, audioDuration);
+  const exportTiming = getEffectiveExportDuration(config, audioDuration, ttsSync);
   const exportDurSec = Math.max(1, Math.round(exportTiming.effectiveDuration));
+  const voiceSyncActive = Boolean(exportTiming.sub?.voiceSynced);
 
   return (
     <div style={panelStyle}>
@@ -1457,6 +1458,14 @@ export default function ControlPanel({
 
               <Toggle
                 accentColor={accent}
+                label="Synchroniser les sous-titres sur la voix"
+                value={config.syncSubtitlesToVoice !== false}
+                onChange={v => set('syncSubtitlesToVoice', v)}
+                hint="Calage mot-à-mot exact via timestamps ElevenLabs"
+              />
+
+              <Toggle
+                accentColor={accent}
                 label="Auto-ducking musique (FFmpeg)"
                 value={config.autoDucking !== false}
                 onChange={v => set('autoDucking', v)}
@@ -1550,9 +1559,17 @@ export default function ControlPanel({
                     setElPreviewLoading(false);
                     if (url) { const a = new Audio(url); a.play(); }
                   }} style={{
-                    padding: '6px 0', borderRadius: 7, background: `${accent}18`,
-                    border: `1px solid ${accent}45`, color: accent, fontSize: 11, fontWeight: 600, cursor: 'pointer',
-                  }}>{elPreviewLoading ? '⏳ Génération…' : '▶ Générer & écouter'}</button>
+                    padding: '7px 0', borderRadius: 7, background: `${accent}20`,
+                    border: `1px solid ${accent}55`, color: accent, fontSize: 11, fontWeight: 700, cursor: 'pointer',
+                  }}>{elPreviewLoading ? '⏳ Génération & synchro…' : '⚡ Générer, synchroniser & écouter'}</button>
+                  {ttsSync && ttsSync.subLines?.length > 0 && (
+                    <div style={{
+                      fontSize: 10, color: '#4ade80', background: 'rgba(74,222,128,0.1)',
+                      border: '1px solid rgba(74,222,128,0.3)', borderRadius: 6, padding: '5px 8px',
+                    }}>
+                      ✓ Synchro mot-à-mot prête ({ttsSync.subLines.length} ligne{ttsSync.subLines.length > 1 ? 's' : ''}, {ttsSync.speechDuration.toFixed(1)}s)
+                    </div>
+                  )}
                   {hookTTSError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{hookTTSError}</div>}
                 </>)}
               </>)}
@@ -1564,6 +1581,14 @@ export default function ControlPanel({
             <Toggle accentColor={accent} label="Activer les sous-titres" value={config.afterHookEnabled || false} onChange={v => set('afterHookEnabled', v)}
               hint="Fonctionne avec ou sans Hook d’intro" />
             {config.afterHookEnabled && (<>
+              {voiceSyncActive && (
+                <div style={{
+                  fontSize: 10.5, color: '#4ade80', background: 'rgba(74,222,128,0.1)',
+                  border: '1px solid rgba(74,222,128,0.3)', borderRadius: 7, padding: '6px 9px', lineHeight: 1.35,
+                }}>
+                  🎙️ <strong>Synchro mot-à-mot ElevenLabs active</strong> : chaque mot s’allume exactement quand la voix le prononce ({exportTiming.sub.speakSpan.toFixed(1)}s + {exportTiming.sub.endPadding.toFixed(2)}s de marge).
+                </div>
+              )}
               <button onClick={onGenerateAnecdotes} disabled={anecdotesLoading} style={{
                 padding: '7px 0', borderRadius: 7, cursor: anecdotesLoading ? 'wait' : 'pointer',
                 border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 11, fontWeight: 700,
