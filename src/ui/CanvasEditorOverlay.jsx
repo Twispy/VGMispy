@@ -141,7 +141,7 @@ export default function CanvasEditorOverlay({
           };
         }
         if (selectedId === 'hook') {
-          const curY = H * (prev.hookPositionY ?? 0.45);
+          const curY = H * (prev.hookPositionY ?? 0.22);
           return { ...prev, hookPositionY: clamp(Math.round(((curY + dy) / H) * 1000) / 1000, 0.10, 0.85) };
         }
         if (selectedId === 'afterHook') {
@@ -267,9 +267,9 @@ export default function CanvasEditorOverlay({
         hudText = `🎬 Gameplay  ${nw}×${nh}px`;
         onConfigChange(prev => ({ ...prev, gameplayW: nw, gameplayH: nh }));
       } else if (id === 'hook' && mode === 'move') {
-        const rawY = clamp(H * (snap0.hookPositionY ?? 0.45) + dy, H * 0.10, H * 0.85);
+        const rawY = clamp(H * (snap0.hookPositionY ?? 0.22) + dy, H * 0.10, H * 0.85);
         const sy = snapValue(rawY, [
-          { pos: H * 0.45, label: 'Défaut' },
+          { pos: H * 0.22, label: 'Tiers haut' },
           { pos: H / 2, label: 'Centre Y' },
         ], noSnap);
         hGuide = sy.guide;
@@ -318,7 +318,7 @@ export default function CanvasEditorOverlay({
       }
       if (id === 'watermark') return { ...prev, watermarkX: 0.85, watermarkY: 0.06, watermarkSize: 120 };
       if (id === 'gameplay') return { ...prev, gameplayX: 30, gameplayY: 30, gameplayW: 340, gameplayH: 280 };
-      if (id === 'hook') return { ...prev, hookPositionY: 0.45 };
+      if (id === 'hook') return { ...prev, hookPositionY: 0.22 };
       if (id === 'afterHook') return { ...prev, afterHookPositionY: 0.78 };
       return prev;
     });
@@ -363,7 +363,7 @@ export default function CanvasEditorOverlay({
   const wmCy = (config.watermarkY ?? 0.06) * H;
   const wmHit = Math.max(wmSize, 42 / s); // ensure easy grab on small logos
 
-  const hookCy = H * (config.hookPositionY ?? 0.45);
+  const hookCy = H * (config.hookPositionY ?? 0.22);
   const afterHookCy = H * (config.afterHookPositionY ?? 0.78);
 
   const isVisibleOutline = (id) => hoveredId === id || selectedId === id || activeDrag?.id === id;
@@ -563,7 +563,7 @@ export default function CanvasEditorOverlay({
             ...outlineStyle('hook'),
           }}
         >
-          {isVisibleOutline('hook') && !activeDrag && tagPill(`🎬 Hook Intro (Y: ${Math.round((config.hookPositionY ?? 0.45) * 100)}%)`)}
+          {isVisibleOutline('hook') && !activeDrag && tagPill(`🎬 Hook Intro (Y: ${Math.round((config.hookPositionY ?? 0.22) * 100)}%)`)}
         </div>
       )}
 

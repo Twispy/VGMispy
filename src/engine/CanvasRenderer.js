@@ -4,6 +4,8 @@
 // This canvas IS the export target — what you see is what you get.
 // ═══════════════════════════════════════════════════════════════
 
+import { getSubtitleTiming, getEffectiveExportDuration } from './timelineUtils';
+
 const W = 1080;
 const H = 1920;
 const CX = W / 2;
@@ -35,6 +37,7 @@ export function createRenderer(canvas) {
   let bgVideo = null;
   let bgType = 'none'; // 'none' | 'image' | 'video'
   let gameplayVideo = null; // gameplay footage for corner window
+  let brollMediaMap = {};   // { [insertId]: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement }
 
   // Offscreen canvases for blur & caching
   const bgOffscreen = document.createElement('canvas');
@@ -105,10 +108,10 @@ export function createRenderer(canvas) {
 
   // ── Intro animation state ──
   let introProgress = 0;
-  const INTRO_DURATION = 1.5; // seconds
+  const INTRO_DURATION = 0.28; // snappy pop-in at t=0 (bright from frame 0)
   let startTime = null;
   let cardProgress = 0;       // separate progress for card — starts after hook ends
-  const CARD_ANIM_DURATION = 1.0;
+  const CARD_ANIM_DURATION = 0.35;
 
   // ── Fade state (for export) ──
   let fadeAlpha = 0; // 0 = fully visible, 1 = fully black
@@ -209,6 +212,10 @@ export function createRenderer(canvas) {
     img.crossOrigin = 'anonymous';
     img.onload = () => { watermarkImg = img; };
     img.src = src;
+  }
+
+  function setBrollMedia(map) {
+    brollMediaMap = map || {};
   }
 
   function startFadeIn(durationSec = FADE_DURATION) {
@@ -540,8 +547,10 @@ export function createRenderer(canvas) {
     const labelRatio = config.labelRatio ?? LABEL_RATIO;
     const discStyle = config.discStyle || 'vinyl';
 
-    // Intro scale
-    const introScale = easeOutBack(Math.min(introProgress / 0.8, 1));
+    // Intro scale: bright & visible at frame 0 with snappy 0.28s pop-in (unless glitch vinylIntro is enabled)
+    const introScale = config.vinylIntro
+      ? easeOutBack(Math.min(introProgress / 0.8, 1))
+      : 0.88 + 0.12 * easeOutBack(Math.min(introProgress, 1));
     const vinylScale = introScale;
     const r = vinylR;
     const labelR = r * labelRatio;
@@ -2209,6 +2218,108 @@ export function createRenderer(canvas) {
     introGlitchFired = false;
   }
 
+  // ══════════════════════════════════════════
+  // B-ROLL VISUAL INSERTS (card or fullscreen, 0.18s transition)
+  // ══════════════════════════════════════════
+  function drawBrollInserts() {
+    const inserts = config.brollInserts;
+    if (!inserts || inserts.length === 0) return;
+
+    const relElapsed = (isPlaying && startTime !== null)
+      ? (time - startTime)
+      : Math.max(0, audioCurrentTime - (config.exportStart || 0));
+
+    const accent = config.accentColor || '#a78bfa';
+
+    for (let i = 0; i < inserts.length; i++) {
+      const ins = inserts[i];
+      if (!ins || !ins.id) continue;
+      const start = Math.max(0, Number(ins.startTime) || 0);
+      const dur = Math.max(0.2, Number(ins.duration) || 2);
+      const localT = relElapsed - start;
+      if (localT < 0 || localT > dur) continue;
+
+      const media = brollMediaMap[ins.id];
+      if (!media) continue;
+      if (media instanceof HTMLVideoElement && media.readyState < 2) continue;
+      if (media instanceof HTMLImageElement && (!media.complete || !media.naturalWidth)) continue;
+
+      const trans = Math.min(0.18, dur * 0.25);
+      const inT = trans > 0 ? Math.min(1, localT / trans) : 1;
+      const outT = trans > 0 ? Math.min(1, (dur - localT) / trans) : 1;
+      const alpha = easeOutCubic(Math.max(0, Math.min(inT, outT)));
+      const popScale = 0.94 + 0.06 * easeOutCubic(inT);
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      if (ins.mode === 'fullscreen') {
+        // Fullscreen B-roll over background & vinyl, keeping subtitles legible above
+        ctx.translate(CX, H / 2);
+        ctx.scale(popScale, popScale);
+        ctx.translate(-CX, -H / 2);
+        drawImageCover(ctx, media, 0, 0, W, H);
+
+        // Subtle readability scrim at top & bottom for Hook / Subtitles / CTA
+        const scrim = ctx.createLinearGradient(0, 0, 0, H);
+        scrim.addColorStop(0, 'rgba(4,4,12,0.42)');
+        scrim.addColorStop(0.28, 'rgba(4,4,12,0.08)');
+        scrim.addColorStop(0.65, 'rgba(4,4,12,0.12)');
+        scrim.addColorStop(1, 'rgba(4,4,12,0.58)');
+        ctx.fillStyle = scrim;
+        ctx.fillRect(0, 0, W, H);
+      } else {
+        // Crisp rounded B-roll card centered cleanly above/over the vinyl
+        const cardW = 840;
+        const cardH = 510;
+        const cardCx = CX;
+        const cardCy = Math.round(H * 0.34);
+        const x = cardCx - cardW / 2;
+        const y = cardCy - cardH / 2;
+        const rad = 26;
+
+        ctx.translate(cardCx, cardCy);
+        ctx.scale(popScale, popScale);
+        ctx.translate(-cardCx, -cardCy);
+
+        // Deep drop shadow
+        ctx.save();
+        ctx.shadowColor = 'rgba(0,0,0,0.78)';
+        ctx.shadowBlur = 46;
+        ctx.shadowOffsetY = 16;
+        ctx.fillStyle = '#090914';
+        ctx.beginPath();
+        ctx.roundRect(x, y, cardW, cardH, rad);
+        ctx.fill();
+        ctx.restore();
+
+        // Clipped crisp media
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(x, y, cardW, cardH, rad);
+        ctx.clip();
+        drawImageCover(ctx, media, x, y, cardW, cardH);
+        ctx.restore();
+
+        // Clean outer accent frame
+        ctx.beginPath();
+        ctx.roundRect(x, y, cardW, cardH, rad);
+        ctx.strokeStyle = rgba(accent, 0.85);
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        // Inner crisp white edge highlight
+        ctx.beginPath();
+        ctx.roundRect(x + 2, y + 2, cardW - 4, cardH - 4, rad - 2);
+        ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
   function drawHookIntro() {
     if (!config.showHookIntro) return;
     if (!isPlaying) { hookStartTime = null; return; }
@@ -2231,14 +2342,21 @@ export function createRenderer(canvas) {
 
     if (activePhases.length === 0) return;
 
-    // Dark overlay — opacity controlled by config
-    const maxAlpha = config.hookOverlayOpacity ?? 0.85;
+    // Top-weighted readability veil so vinyl, background & equalizer stay vivid from frame 0
+    const maxAlpha = config.hookOverlayOpacity ?? 0.35;
     const hookAlpha = elapsed < hookDuration * 0.85
       ? maxAlpha
       : maxAlpha * (1 - (elapsed - hookDuration * 0.85) / (hookDuration * 0.15));
     ctx.save();
-    ctx.fillStyle = `rgba(6, 6, 12, ${hookAlpha})`;
-    ctx.fillRect(0, 0, W, H);
+    if (hookAlpha > 0.005) {
+      const veilGrad = ctx.createLinearGradient(0, 0, 0, H);
+      veilGrad.addColorStop(0, `rgba(6, 6, 12, ${Math.min(0.95, hookAlpha * 1.35)})`);
+      veilGrad.addColorStop(0.38, `rgba(6, 6, 12, ${hookAlpha * 0.72})`);
+      veilGrad.addColorStop(0.75, `rgba(6, 6, 12, ${hookAlpha * 0.25})`);
+      veilGrad.addColorStop(1, `rgba(6, 6, 12, ${hookAlpha * 0.35})`);
+      ctx.fillStyle = veilGrad;
+      ctx.fillRect(0, 0, W, H);
+    }
 
     // Divide time equally among active phases
     const phaseTime = hookDuration / activePhases.length;
@@ -2255,24 +2373,22 @@ export function createRenderer(canvas) {
   }
 
   // Dynamic CapCut-style text overlay (works with OR without Hook Intro!)
+  // Includes accelerated word speed (default 1.25×) & anti-cut end padding (default 1.35s)
   function drawHookTextOverlay() {
     if (!config.afterHookEnabled) return;
     if (!isPlaying || startTime === null) return;
 
-    const useAfterHook = config.showHookIntro && (config.afterHookAutoStart !== false);
-    const subStart = useAfterHook ? (config.hookDuration || 5) : Math.max(0, config.afterHookStart ?? 0);
-    const overlayDuration = config.afterHookDuration ?? 4;
+    const sub = getSubtitleTiming(config);
+    if (!sub.enabled) return;
+
     const elapsed = time - startTime;
-    const overlayElapsed = elapsed - subStart;
+    const overlayElapsed = elapsed - sub.start;
 
-    if (overlayElapsed < 0 || overlayElapsed > overlayDuration) return;
-
-    const rawLines = (config.afterHookLines || []).map(l => (l || '').trim()).filter(Boolean);
-    if (rawLines.length === 0) return;
+    if (overlayElapsed < 0 || overlayElapsed > sub.totalVisibleDur) return;
 
     const style = config.afterHookStyle || 'capcut'; // 'capcut' | 'karaoke' | 'bounce' | 'classic'
     const uppercase = Boolean(config.afterHookUppercase);
-    const lines = uppercase ? rawLines.map(l => l.toUpperCase()) : rawLines;
+    const lines = uppercase ? sub.lines.map(l => l.toUpperCase()) : sub.lines;
 
     const font = config.afterHookFont || config.cardFont || "'Outfit', sans-serif";
     const fontColor = config.fontColor || '#ffffff';
@@ -2284,7 +2400,9 @@ export function createRenderer(canvas) {
     // Weight each line's slice proportionally to its word count (min weight 3) for natural reading speed
     const weights = lines.map(l => Math.max(3, l.split(/\s+/).length));
     const totalWeight = weights.reduce((a, b) => a + b, 0);
-    const p = overlayElapsed / overlayDuration;
+
+    const inEndPadding = overlayElapsed > sub.speakSpan;
+    const p = Math.min(1, overlayElapsed / Math.max(0.1, sub.speakSpan));
 
     let acc = 0;
     let lineIdx = lines.length - 1;
@@ -2302,25 +2420,27 @@ export function createRenderer(canvas) {
     }
 
     const line = lines[lineIdx];
-    const lp = Math.max(0, Math.min(1, (p - sliceStart) / Math.max(0.001, sliceSpan)));
+    const lp = inEndPadding ? 1 : Math.max(0, Math.min(1, (p - sliceStart) / Math.max(0.001, sliceSpan)));
 
-    // Smooth entrance & exit alpha + subtle pop-in scale for the whole line
+    // Smooth entrance & exit alpha (holds cleanly through endPadding, fades gently in final 0.25s)
+    const fadeOutTail = Math.min(0.25, Math.max(0.12, sub.endPadding * 0.3));
+    const timeRemaining = sub.totalVisibleDur - overlayElapsed;
     let alpha = 1;
-    if (lp < 0.08) alpha = lp / 0.08;
+    if (lp < 0.08 && !inEndPadding) alpha = lp / 0.08;
     else if (lp > 0.90 && lineIdx < lines.length - 1) alpha = (1 - lp) / 0.10;
-    else if (p > 0.94) alpha = (1 - p) / 0.06;
+    else if (timeRemaining < fadeOutTail) alpha = timeRemaining / fadeOutTail;
     alpha = Math.max(0, Math.min(1, alpha));
 
-    const lineEntranceScale = lp < 0.12 ? 0.88 + 0.12 * easeOutBack(lp / 0.12) : 1;
+    const lineEntranceScale = (!inEndPadding && lp < 0.12) ? 0.88 + 0.12 * easeOutBack(lp / 0.12) : 1;
 
     const words = line.split(/\s+/).filter(Boolean);
     if (words.length === 0) return;
 
-    // Active word progression across [0.06 .. 0.86] of the line duration (leaves brief hold at end)
-    const activePhase = Math.max(0, Math.min(1, (lp - 0.06) / 0.78));
+    // Word-by-word highlight runs briskly across the line; during endPadding the last word stays fully resolved
+    const activePhase = inEndPadding ? 1 : Math.max(0, Math.min(1, (lp - 0.04) / 0.90));
     const exactWordPos = activePhase * words.length;
     const activeWordIdx = Math.min(words.length - 1, Math.floor(exactWordPos));
-    const wordLocalP = Math.max(0, Math.min(1, exactWordPos - activeWordIdx)); // 0→1 within active word
+    const wordLocalP = inEndPadding ? 1 : Math.max(0, Math.min(1, exactWordPos - activeWordIdx));
 
     ctx.save();
     const fontWeight = style === 'classic' ? 700 : 900;
@@ -2500,15 +2620,122 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  function drawHookPhaseText(font, fontColor, progress) {
-    const hookText = config.hookText || "You forgot this masterpiece...";
-    const fontSize = config.hookTextFontSize ?? 42;
-    const lineHeight = fontSize * 1.4;
-    const maxWidth = W - 120; // 60px padding each side
+  // ══════════════════════════════════════════
+  // FINAL QUESTION / CTA BLOCK (last 2s of video)
+  // ══════════════════════════════════════════
+  function drawOutroCTA() {
+    const timing = getEffectiveExportDuration(config, audioDuration);
+    if (!timing.hasCta) return;
+    if (!isPlaying || startTime === null) return;
 
-    ctx.font = `600 ${fontSize}px ${font}`;
+    const elapsed = time - startTime;
+    const localT = elapsed - timing.ctaStart;
+    if (localT < 0 || localT > timing.ctaDuration + 0.15) return;
+
+    const accent = config.accentColor || '#a78bfa';
+    const font = config.cardFont || "'Outfit', sans-serif";
+    const fontColor = config.fontColor || '#ffffff';
+
+    const inT = Math.min(1, localT / 0.24);
+    const popScale = 0.84 + 0.16 * easeOutBack(inT);
+    const alpha = easeOutCubic(inT);
+
+    const fontSize = 44;
+    const lineH = fontSize * 1.32;
+    const maxTextW = W - 200;
+
+    ctx.save();
+    ctx.font = `800 ${fontSize}px ${font}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
+    // Wrap CTA text cleanly
+    const words = timing.ctaText.split(/\s+/).filter(Boolean);
+    const rows = [];
+    let cur = '';
+    for (const w of words) {
+      const test = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(test).width > maxTextW && cur) {
+        rows.push(cur);
+        cur = w;
+      } else {
+        cur = test;
+      }
+    }
+    if (cur) rows.push(cur);
+
+    const widest = Math.max(360, ...rows.map(r => ctx.measureText(r).width));
+    const padX = 56;
+    const padTop = 58;
+    const padBottom = 34;
+    const boxW = Math.min(W - 80, widest + padX * 2);
+    const boxH = rows.length * lineH + padTop + padBottom;
+    const centerY = Math.round(H * 0.56);
+    const boxX = CX - boxW / 2;
+    const boxY = centerY - boxH / 2;
+
+    ctx.globalAlpha = alpha;
+    ctx.translate(CX, centerY);
+    ctx.scale(popScale, popScale);
+    ctx.translate(-CX, -centerY);
+
+    // Dark glass CTA card with glowing accent rim
+    ctx.save();
+    ctx.shadowColor = rgba(accent, 0.55);
+    ctx.shadowBlur = 36;
+    ctx.fillStyle = 'rgba(8, 8, 18, 0.90)';
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 24);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 24);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // Small glowing pill tag at top center
+    const tagText = '💬  DIS-LE EN COMMENTAIRE';
+    ctx.font = `700 18px 'Space Mono', monospace`;
+    const tagW = ctx.measureText(tagText).width + 32;
+    const tagH = 34;
+    const tagY = boxY - tagH / 2;
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.roundRect(CX - tagW / 2, tagY, tagW, tagH, 17);
+    ctx.fill();
+
+    const { r: ar, g: ag, b: ab } = hexToRgb(accent);
+    const lum = (0.299 * ar + 0.587 * ag + 0.114 * ab) / 255;
+    ctx.fillStyle = lum > 0.58 ? '#0a0a12' : '#ffffff';
+    ctx.fillText(tagText, CX, tagY + tagH / 2 + 1);
+
+    // Bold CTA question text
+    ctx.font = `800 ${fontSize}px ${font}`;
+    ctx.fillStyle = fontColor;
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 3;
+    const firstRowY = boxY + padTop + lineH / 2 - 4;
+    rows.forEach((row, idx) => {
+      ctx.fillText(row, CX, firstRowY + idx * lineH);
+    });
+
+    ctx.restore();
+  }
+
+  function drawHookPhaseText(font, fontColor, progress) {
+    const hookText = config.hookText || "You forgot this masterpiece...";
+    const fontSize = config.hookTextFontSize ?? 58;
+    const lineHeight = fontSize * 1.28;
+    const maxWidth = W - 110; // crisp mobile safe margins
+
+    ctx.font = `800 ${fontSize}px ${font}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
 
     // Pre-compute wrapped lines from full text
     const words = hookText.split(' ');
@@ -2526,16 +2753,17 @@ export function createRenderer(canvas) {
     if (currentLine) wrappedLines.push(currentLine);
 
     const totalChars = hookText.length;
-    const charsToShow = Math.floor(progress * totalChars * 1.2);
+    const charsToShow = Math.floor(progress * totalChars * 1.45);
     const visibleChars = Math.min(charsToShow, totalChars);
-    const flickering = charsToShow <= totalChars && Math.random() > 0.7;
 
-    // Determine which lines/chars are visible
+    // Upper-third mobile positioning (default Y = 0.22) + subtle pop-in
     const totalHeight = wrappedLines.length * lineHeight;
-    const startY = H * (config.hookPositionY ?? 0.45) - totalHeight / 2 + lineHeight / 2;
+    const anchorY = H * (config.hookPositionY ?? 0.22);
+    const startY = anchorY - totalHeight / 2 + lineHeight / 2;
+    const textFade = progress > 0.86 ? Math.max(0, 1 - (progress - 0.86) / 0.14) : 1;
+    const strokeW = Math.max(8, Math.round(fontSize * 0.20));
 
     let charsLeft = visibleChars;
-    // Last visible line index (for cursor placement)
     let lastLineIdx = 0;
     let lastLineVisible = '';
 
@@ -2549,40 +2777,38 @@ export function createRenderer(canvas) {
 
       const lineY = startY + i * lineHeight;
 
-      // RGB split
-      if (progress < 0.8) {
-        ctx.globalAlpha = 0.15;
-        ctx.fillStyle = '#ff0040';
-        ctx.fillText(visibleLine, CX + 2, lineY);
-        ctx.fillStyle = '#00aaff';
-        ctx.fillText(visibleLine, CX - 2, lineY);
-      }
+      // High-contrast dark outline + drop shadow (readable over bright video without dark veil)
+      ctx.save();
+      ctx.globalAlpha = textFade;
+      ctx.shadowColor = 'rgba(0,0,0,0.92)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 5;
+      ctx.strokeStyle = 'rgba(0,0,0,0.96)';
+      ctx.lineWidth = strokeW;
+      ctx.strokeText(visibleLine, CX, lineY);
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
 
-      ctx.globalAlpha = flickering ? 0.5 : 1;
       ctx.fillStyle = fontColor;
       ctx.fillText(visibleLine, CX, lineY);
+      ctx.restore();
     }
 
-    // Cursor on last visible line
-    if (charsToShow <= totalChars && Math.floor(time * 4) % 2 === 0) {
+    // Blinking cursor while typing
+    if (charsToShow <= totalChars && Math.floor(time * 5) % 2 === 0) {
       const cursorLineY = startY + lastLineIdx * lineHeight;
-      const cursorX = CX + ctx.measureText(lastLineVisible).width / 2 + 4;
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = fontColor;
-      ctx.fillRect(cursorX, cursorLineY - fontSize / 2, 3, fontSize);
+      const cursorX = CX + ctx.measureText(lastLineVisible).width / 2 + 6;
+      ctx.globalAlpha = textFade;
+      ctx.fillStyle = config.accentColor || fontColor;
+      ctx.fillRect(cursorX, cursorLineY - fontSize * 0.45, 4, fontSize * 0.9);
     }
 
-    // Fade out at end
-    if (progress > 0.85) {
-      ctx.fillStyle = `rgba(6, 6, 12, ${(progress - 0.85) / 0.15 * 0.9})`;
-      ctx.fillRect(0, 0, W, H);
-    }
     ctx.globalAlpha = 1;
   }
 
   function drawHookPhaseGameName(font, fontColor, progress) {
     const gameName = config.gameName || 'GAME';
-    const posY = H * (config.hookPositionY ?? 0.45);
+    const posY = H * (config.hookPositionY ?? 0.22);
     const glitchChars = '█▓░▒╔╗╚╝║═!@#$%&*?<>';
     const settledRatio = Math.pow(progress, 0.6);
 
@@ -2631,7 +2857,7 @@ export function createRenderer(canvas) {
     const gameYear = parseInt(config.gameYear) || currentYear;
     const yearsAgo = currentYear - gameYear;
     if (yearsAgo <= 0) return;
-    const posY = H * (config.hookPositionY ?? 0.45);
+    const posY = H * (config.hookPositionY ?? 0.22);
 
     const displayNum = Math.min(Math.floor(progress * 3 * yearsAgo), yearsAgo);
     const fadeIn = Math.min(progress * 3, 1);
@@ -2808,7 +3034,9 @@ export function createRenderer(canvas) {
       ? (config.hookDuration || 5)
       : 0;
     const vinylIntroStart = startTime + vinylIntroDelay;
-    const introDur = config.vinylIntroDuration || INTRO_DURATION;
+    const introDur = config.vinylIntro
+      ? (config.vinylIntroDuration || 1.5)
+      : INTRO_DURATION;
     introProgress = Math.min(Math.max(0, (time - vinylIntroStart) / introDur), 1);
 
     // Fire glitch + flash at the moment the vinyl intro begins
@@ -2847,8 +3075,10 @@ export function createRenderer(canvas) {
       drawVignette();
       drawTimedEffects();
       drawBeatSyncEffects();
+      drawBrollInserts();
       drawHookIntro();
       drawHookTextOverlay();
+      drawOutroCTA();
       drawHookTransition();
       drawWatermark();
       drawFade();
@@ -3030,6 +3260,7 @@ export function createRenderer(canvas) {
     setBackground,
     setBackgroundVideo,
     setWatermark,
+    setBrollMedia,
     startFadeIn,
     startFadeOut,
     resetFade,

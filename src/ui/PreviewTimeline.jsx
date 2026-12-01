@@ -1,9 +1,10 @@
 import React, { useRef } from 'react';
+import { getEffectiveExportDuration } from '../engine/timelineUtils';
 
 /**
  * PreviewTimeline — interactive timeline.
  * - Curseur mis à jour via DOM ref (pas de re-render par frame)
- * - Segments draggables : fade in, hook, after-hook, fade out
+ * - Segments draggables : fade in, hook, sous-titres, B-roll, CTA final, fade out
  * - Clic sur la piste = seek
  */
 export default function PreviewTimeline({
@@ -11,10 +12,10 @@ export default function PreviewTimeline({
   cursorRef, timeRef,
   onSeek, onConfigChange,
 }) {
-  const accent     = accentColor || '#a78bfa';
-  const exportStart = config.exportStart || 0;
-  const exportEnd   = config.exportEnd   || audioDuration || 30;
-  const exportDur   = Math.max(1, exportEnd - exportStart);
+  const accent      = accentColor || '#a78bfa';
+  const timing      = getEffectiveExportDuration(config, audioDuration);
+  const exportStart = timing.exportStart;
+  const exportDur   = timing.effectiveDuration;
 
   const trackRef    = useRef(null);
   const draggingRef = useRef(null); // { key, onMove }
@@ -84,8 +85,8 @@ export default function PreviewTimeline({
   const fadeIn   = config.exportFadeIn   || 0;
   const hookDur  = config.hookDuration   || 5;
   const subAuto  = config.showHookIntro && (config.afterHookAutoStart !== false);
-  const subStart = subAuto ? hookDur : Math.max(0, config.afterHookStart ?? 0);
-  const afterDur = config.afterHookDuration || 4;
+  const subStart = timing.sub.start;
+  const subEnd   = Math.min(exportDur, timing.sub.end);
   const fadeOut  = config.exportFadeOut  || 0;
 
   const segments = [];
@@ -103,10 +104,28 @@ export default function PreviewTimeline({
   });
   if (config.afterHookEnabled) segments.push({
     id: 'afterHook', label: 'Sous-titres',
-    start: subStart, end: Math.min(exportDur, subStart + afterDur),
+    start: subStart, end: subEnd,
     color: 'rgba(52,211,153,0.45)',
     handle: afterHookHandle, handleSide: 'right',
     leftHandle: !subAuto ? afterHookStartHandle : null,
+  });
+  (config.brollInserts || []).forEach((ins, idx) => {
+    const bStart = Math.max(0, Number(ins.startTime) || 0);
+    const bEnd = Math.min(exportDur, bStart + Math.max(0.2, Number(ins.duration) || 2));
+    if (bEnd > bStart) {
+      segments.push({
+        id: `broll-${ins.id || idx}`,
+        label: `B-roll ${idx + 1}`,
+        start: bStart,
+        end: bEnd,
+        color: 'rgba(56,189,248,0.5)',
+      });
+    }
+  });
+  if (timing.hasCta) segments.push({
+    id: 'cta', label: 'CTA',
+    start: timing.ctaStart, end: timing.ctaEnd,
+    color: 'rgba(244,114,182,0.55)',
   });
   if (fadeOut > 0) segments.push({
     id: 'fadeOut', label: 'Fade out',

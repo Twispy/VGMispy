@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.5.3',
+    title: 'VGM Vinyl Creator v1.6.0',
     autoHideMenuBar: true,
   });
 
@@ -590,6 +590,9 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
       fadeOut = 0,
       ttsPath = null,
       ttsDuration = 0,
+      ttsDelaySec = 0,
+      autoDucking = true,
+      duckingDb = -14,
       tempFilesToClean = [],
     } = opts || {};
 
@@ -620,7 +623,7 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
     }
 
     if (hasAudio) {
-      // Build exact sample-accurate audio filtergraph (norm + fades + smooth TTS ducking)
+      // Build exact sample-accurate audio filtergraph (norm + fades + dynamic sidechaincompress auto-ducking)
       const musicFilters = ['aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'];
       if (normGain && Math.abs(normGain - 1) > 0.001) {
         musicFilters.push(`volume=${Number(normGain).toFixed(4)}`);
@@ -631,17 +634,37 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
       if (fadeOut > 0 && duration > fadeOut) {
         musicFilters.push(`afade=t=out:st=${Math.max(0, duration - fadeOut).toFixed(3)}:d=${Number(fadeOut).toFixed(3)}`);
       }
+      musicFilters.push(`apad=whole_dur=${Number(duration).toFixed(3)}`, `atrim=0:${Number(duration).toFixed(3)}`);
 
       if (hasTts) {
-        const ramp = 0.3;
-        const dEnd = Number(ttsDuration).toFixed(3);
-        const dRestoreEnd = Number(ttsDuration + ramp).toFixed(3);
-        // Smooth 0.3s duck down to 0.15 during TTS, then 0.3s ramp back to 1.0
-        musicFilters.push(
-          `volume='if(lt(t,${ramp}),1-0.85*(t/${ramp}),if(lt(t,${dEnd}),0.15,if(lt(t,${dRestoreEnd}),0.15+0.85*((t-${dEnd})/${ramp}),1)))':eval=frame`
-        );
-        const fc = `[1:a]${musicFilters.join(',')}[music];[2:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[tts];[music][tts]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`;
-        args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
+        const delayMs = Math.max(0, Math.round((ttsDelaySec || 0) * 1000));
+        const ttsFilters = ['aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'];
+        if (delayMs > 0) {
+          ttsFilters.push(`adelay=${delayMs}|${delayMs}`);
+        }
+        ttsFilters.push(`apad=whole_dur=${Number(duration).toFixed(3)}`, `atrim=0:${Number(duration).toFixed(3)}`);
+
+        if (autoDucking !== false) {
+          // True dynamic sidechain auto-ducking (-12 to -15 dB while voice speaks,
+          // smooth 320ms recovery back to 0 dB during pauses, musical drops & outro)
+          const absDb = Math.max(6, Math.min(20, Math.abs(duckingDb || 14)));
+          const ratio = Math.max(2, Math.min(20, Number((absDb * 0.65).toFixed(1))));
+          const fc = [
+            `[1:a]${musicFilters.join(',')}[music]`,
+            `[2:a]${ttsFilters.join(',')}[tts_full]`,
+            `[tts_full]asplit=2[tts_mix][tts_sc]`,
+            `[music][tts_sc]sidechaincompress=threshold=0.025:ratio=${ratio}:attack=25:release=320:knee=4:detection=rms:link=average:level_sc=1.6:makeup=1[music_ducked]`,
+            `[music_ducked][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`,
+          ].join(';');
+          args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
+        } else {
+          const fc = [
+            `[1:a]${musicFilters.join(',')}[music]`,
+            `[2:a]${ttsFilters.join(',')}[tts_mix]`,
+            `[music][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`,
+          ].join(';');
+          args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
+        }
       } else {
         const fc = `[1:a]${musicFilters.join(',')}[aout]`;
         args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');

@@ -14,6 +14,7 @@ import { generateAnecdotes } from './engine/anecdoteGenerator';
 import { generateMetadata, formatMetadataText } from './engine/metadataGenerator';
 import { generateHooks } from './engine/hookGenerator';
 import { extractPaletteFromSrc, buildPaletteFromAccent } from './engine/paletteExtractor';
+import { getSubtitleTiming, getEffectiveExportDuration } from './engine/timelineUtils';
 
 // ── Turns an Anthropic SDK error into a short, user-facing French message ──
 function describeAnthropicError(e) {
@@ -78,22 +79,31 @@ const DEFAULT_CONFIG = {
   discColor: '',               // empty = follows accentColor (for vinyl-colored)
   showHookIntro: false,
   hookText: "You forgot this masterpiece...",
-  hookTextFontSize: 42,
+  hookTextFontSize: 58,
+  hookPositionY: 0.22,
   hookDuration: 5,
-  hookOverlayOpacity: 0.85,
+  hookOverlayOpacity: 0.35,
   afterHookEnabled: false,
   afterHookLines: [""],
   afterHookAutoStart: true,        // when Hook Intro is ON: start right after hook; otherwise use afterHookStart
   afterHookStart: 0.5,             // start time in seconds (relative to export start) when independent
   afterHookDuration: 4,
+  afterHookSpeed: 1.25,            // +25% snappier word-by-word highlighting by default
+  afterHookEndPadding: 1.35,       // 1.35s anti-cut hold after last word finishes
   afterHookPositionY: 0.78,
   afterHookFontSize: 44,
   afterHookFont: "'Outfit', sans-serif",
   afterHookStyle: 'capcut',        // 'capcut' | 'karaoke' | 'bounce' | 'classic'
   afterHookUppercase: false,
   afterHookHighlightColor: '',     // empty = follows accentColor
+  outroCtaText: '',                // optional final question / CTA shown during last 2s
+  outroCtaDuration: 2.0,
+  brollInserts: [],                // [{ id, filePath, name, type: 'image'|'video', startTime, duration, mode: 'card'|'fullscreen', trimStart }]
   hookTTS: false,
-  hookTTSProvider: 'system',  // 'system' | 'elevenlabs'
+  hookTTSProvider: 'elevenlabs',   // 'system' | 'elevenlabs'
+  ttsScope: 'hook',                // 'hook' | 'subtitles' | 'both'
+  autoDucking: true,               // FFmpeg sidechaincompress auto-ducking (-12 to -15 dB)
+  duckingDb: -14,
   hookTTSRate: 0.9,
   hookTTSPitch: 1.0,
   hookTTSVoice: '',
@@ -228,7 +238,10 @@ export default function App() {
   const gameplayPathRef = useRef(null);
   const watermarkPathRef = useRef(null);
   const fadeOutTimerRef = useRef(null);
+  const ttsDelayTimerRef = useRef(null);
   const ttsExportElRef = useRef(null);
+  const brollMediaRef = useRef({});   // { [insertId]: HTMLImageElement | HTMLVideoElement }
+  const brollUrlsRef = useRef({});    // { [insertId]: blobUrl }
   const isExportingRef = useRef(false);
   const configRef = useRef(config);
   const beatStateRef = useRef({ history: new Float32Array(60), idx: 0, lastBeat: 0 });
@@ -374,10 +387,41 @@ export default function App() {
           }
         }
       }
-      // Preview loop: jump back to exportStart when reaching exportEnd (disabled during export)
+      // Sync preview B-roll <video> elements with current playback timeline
+      if (!isExportingRef.current && audioRef.current && !isNaN(audioRef.current.duration)) {
+        const cfgNow = configRef.current;
+        const inserts = cfgNow.brollInserts;
+        if (inserts && inserts.length > 0) {
+          const relT = Math.max(0, audioRef.current.currentTime - (cfgNow.exportStart || 0));
+          for (let bi = 0; bi < inserts.length; bi++) {
+            const ins = inserts[bi];
+            if (ins?.type !== 'video') continue;
+            const vid = brollMediaRef.current[ins.id];
+            if (!vid) continue;
+            const bStart = Math.max(0, Number(ins.startTime) || 0);
+            const bDur = Math.max(0.2, Number(ins.duration) || 2);
+            const inWin = relT >= bStart && relT <= bStart + bDur;
+            if (inWin && !audioRef.current.paused) {
+              const targetT = (Number(ins.trimStart) || 0) + (relT - bStart);
+              const wrappedT = (vid.duration && vid.duration > 0) ? (targetT % vid.duration) : targetT;
+              if (vid.paused) {
+                if (vid.readyState >= 1) vid.currentTime = wrappedT;
+                vid.play().catch(() => {});
+              } else if (vid.readyState >= 1 && Math.abs(vid.currentTime - wrappedT) > 0.35) {
+                vid.currentTime = wrappedT;
+              }
+            } else if (!vid.paused) {
+              vid.pause();
+            }
+          }
+        }
+      }
+
+      // Preview loop: jump back to exportStart when reaching effective export end (disabled during export)
       if (!isExportingRef.current && loopPreviewRef.current && audioRef.current && !isNaN(audioRef.current.duration)) {
-        const end = configRef.current.exportEnd || 0;
-        const start = configRef.current.exportStart || 0;
+        const timing = getEffectiveExportDuration(configRef.current, audioRef.current.duration);
+        const start = timing.exportStart;
+        const end = start + timing.effectiveDuration;
         if (end > start && audioRef.current.currentTime >= end) {
           audioRef.current.currentTime = start;
           // Reset hook intro animation + re-trigger TTS at each loop
@@ -571,12 +615,32 @@ export default function App() {
     reader.readAsArrayBuffer(file);
   }), []);
 
-  const generateElevenLabsVoice = useCallback(async () => {
-    const cfg = configRef.current;
+  const getTtsScriptInfo = useCallback((cfg) => {
+    const scope = cfg.ttsScope || 'hook';
+    const sub = getSubtitleTiming(cfg);
+    const hookTxt = (cfg.hookText || '').trim();
+    const subTxt = sub.lines.join('. ');
+
+    if (scope === 'subtitles') {
+      return { text: subTxt, delaySec: sub.start };
+    }
+    if (scope === 'both') {
+      const parts = [];
+      if (cfg.showHookIntro && hookTxt) parts.push(hookTxt);
+      if (subTxt) parts.push(subTxt);
+      return { text: parts.join(' ... '), delaySec: cfg.showHookIntro ? 0 : sub.start };
+    }
+    // Default 'hook'
+    return { text: hookTxt || 'You forgot this masterpiece...', delaySec: 0 };
+  }, []);
+
+  const generateElevenLabsVoice = useCallback(async (cfgOverride = null) => {
+    const cfg = cfgOverride || configRef.current;
     const key = (cfg.elevenLabsKey || '').trim();
     if (!key || !cfg.hookTTSVoiceId) return null;
 
-    const text = cfg.hookText || 'You forgot this masterpiece...';
+    const { text } = getTtsScriptInfo(cfg);
+    if (!text) return null;
     const cacheKey = `${key}|${cfg.hookTTSVoiceId}|${text}|${cfg.hookTTSStability}|${cfg.hookTTSSimilarity}`;
 
     if (hookVoiceCacheRef.current?.key === cacheKey) {
@@ -613,38 +677,56 @@ export default function App() {
       setHookTTSError(e.message || 'Erreur ElevenLabs inconnue');
       return null;
     }
-  }, []);
+  }, [getTtsScriptInfo]);
 
   // Shared TTS trigger — used by togglePlay AND loop detection
   const playHookTTS = useCallback(() => {
     const cfg = configRef.current;
-    if (!cfg.showHookIntro || !cfg.hookTTS) return;
-    if (cfg.hookTTSProvider === 'elevenlabs' && cfg.elevenLabsKey && cfg.hookTTSVoiceId) {
-      generateElevenLabsVoice().then(url => {
-        if (!url) return;
-        if (!hookVoiceRef.current) hookVoiceRef.current = new Audio();
-        hookVoiceRef.current.src = url;
-        analyzerRef.current.duckGain(0.15);
-        hookVoiceRef.current.play().catch(() => {});
-        hookVoiceRef.current.addEventListener('ended', () => {
-          analyzerRef.current.duckGain(1.0);
-        }, { once: true });
-      });
-    } else {
-      const text = cfg.hookText || 'You forgot this masterpiece...';
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate  = cfg.hookTTSRate  ?? 0.9;
-      utterance.pitch = cfg.hookTTSPitch ?? 1.0;
-      if (cfg.hookTTSVoice) {
-        const match = window.speechSynthesis.getVoices().find(v => v.name === cfg.hookTTSVoice);
-        if (match) utterance.voice = match;
+    clearTimeout(ttsDelayTimerRef.current);
+    if (!cfg.hookTTS) return;
+    const scope = cfg.ttsScope || 'hook';
+    if (scope === 'hook' && !cfg.showHookIntro) return;
+    const { text, delaySec } = getTtsScriptInfo(cfg);
+    if (!text) return;
+
+    const duckLin = cfg.autoDucking !== false
+      ? Math.max(0.08, Math.min(0.8, Math.pow(10, (cfg.duckingDb ?? -14) / 20)))
+      : 1.0;
+
+    const startSpeaking = () => {
+      if (!audioRef.current || audioRef.current.paused) return;
+      if (cfg.hookTTSProvider === 'elevenlabs' && cfg.elevenLabsKey && cfg.hookTTSVoiceId) {
+        generateElevenLabsVoice(cfg).then(url => {
+          if (!url || !audioRef.current || audioRef.current.paused) return;
+          if (!hookVoiceRef.current) hookVoiceRef.current = new Audio();
+          hookVoiceRef.current.src = url;
+          analyzerRef.current.duckGain(duckLin, 0.15);
+          hookVoiceRef.current.play().catch(() => {});
+          hookVoiceRef.current.addEventListener('ended', () => {
+            analyzerRef.current.duckGain(1.0, 0.3);
+          }, { once: true });
+        });
+      } else {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.rate  = cfg.hookTTSRate  ?? 0.9;
+        utterance.pitch = cfg.hookTTSPitch ?? 1.0;
+        if (cfg.hookTTSVoice) {
+          const match = window.speechSynthesis.getVoices().find(v => v.name === cfg.hookTTSVoice);
+          if (match) utterance.voice = match;
+        }
+        analyzerRef.current.duckGain(duckLin, 0.15);
+        utterance.onend = () => analyzerRef.current.duckGain(1.0, 0.3);
+        window.speechSynthesis.speak(utterance);
       }
-      analyzerRef.current.duckGain(0.15);
-      utterance.onend = () => analyzerRef.current.duckGain(1.0);
-      window.speechSynthesis.speak(utterance);
+    };
+
+    if (delaySec > 0.05) {
+      ttsDelayTimerRef.current = setTimeout(startSpeaking, delaySec * 1000);
+    } else {
+      startSpeaking();
     }
-  }, [generateElevenLabsVoice]);
+  }, [generateElevenLabsVoice, getTtsScriptInfo]);
 
   // Keep ref in sync so rAF loop can call it without stale closure
   useEffect(() => { triggerHookTTSRef.current = playHookTTS; }, [playHookTTS]);
@@ -665,13 +747,104 @@ export default function App() {
         playHookTTS();
       }).catch(console.error);
     } else {
+      clearTimeout(ttsDelayTimerRef.current);
       audio.pause();
       window.speechSynthesis.cancel();
       hookVoiceRef.current?.pause();
+      Object.values(brollMediaRef.current).forEach(m => {
+        if (m && typeof m.pause === 'function') m.pause();
+      });
       analyzerRef.current.duckGain(1.0);
       setIsPlaying(false);
     }
   }, [playHookTTS]);
+
+  // ══════════════════════════════════════════
+  // B-ROLL VISUAL INSERTS (Image / Video)
+  // ══════════════════════════════════════════
+  const mountBrollElement = useCallback((id, file, forcedType = null) => {
+    if (brollUrlsRef.current[id]) {
+      URL.revokeObjectURL(brollUrlsRef.current[id]);
+    }
+    const url = URL.createObjectURL(file);
+    brollUrlsRef.current[id] = url;
+    const isVideo = forcedType
+      ? forcedType === 'video'
+      : (file.type?.startsWith('video/') || /\.(mp4|webm|mkv|mov|avi|m4v)$/i.test(file.name || ''));
+
+    if (isVideo) {
+      const vid = document.createElement('video');
+      vid.src = url;
+      vid.crossOrigin = 'anonymous';
+      vid.muted = true;
+      vid.loop = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      brollMediaRef.current = { ...brollMediaRef.current, [id]: vid };
+    } else {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.src = url;
+      brollMediaRef.current = { ...brollMediaRef.current, [id]: img };
+    }
+    rendererRef.current?.setBrollMedia(brollMediaRef.current);
+    return isVideo ? 'video' : 'image';
+  }, []);
+
+  const handleAddBroll = useCallback((file, opts = {}) => {
+    if (!file) return;
+    const id = opts.id || `broll-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const type = mountBrollElement(id, file, opts.type || null);
+    const cfgNow = configRef.current;
+    const curRel = audioRef.current
+      ? Math.max(0, Math.round((audioRef.current.currentTime - (cfgNow.exportStart || 0)) * 10) / 10)
+      : 3;
+
+    const newInsert = {
+      id,
+      filePath: opts.filePath || file.path || null,
+      name: file.name || 'Insert',
+      type,
+      startTime: opts.startTime ?? curRel,
+      duration: opts.duration ?? 2.5,
+      mode: opts.mode || 'card',
+      trimStart: opts.trimStart || 0,
+    };
+
+    if (!opts.mediaOnly) {
+      setConfig(prev => ({
+        ...prev,
+        brollInserts: [...(prev.brollInserts || []), newInsert],
+      }));
+      addToast(`Insert B-roll « ${newInsert.name} » ajouté à ${newInsert.startTime}s`, 'success');
+    }
+  }, [mountBrollElement, addToast]);
+
+  const handleUpdateBroll = useCallback((id, patch) => {
+    setConfig(prev => ({
+      ...prev,
+      brollInserts: (prev.brollInserts || []).map(ins => ins.id === id ? { ...ins, ...patch } : ins),
+    }));
+  }, []);
+
+  const handleRemoveBroll = useCallback((id) => {
+    const el = brollMediaRef.current[id];
+    if (el && typeof el.pause === 'function') {
+      try { el.pause(); el.src = ''; } catch (_) {}
+    }
+    if (brollUrlsRef.current[id]) {
+      URL.revokeObjectURL(brollUrlsRef.current[id]);
+      delete brollUrlsRef.current[id];
+    }
+    const nextMap = { ...brollMediaRef.current };
+    delete nextMap[id];
+    brollMediaRef.current = nextMap;
+    rendererRef.current?.setBrollMedia(nextMap);
+    setConfig(prev => ({
+      ...prev,
+      brollInserts: (prev.brollInserts || []).filter(ins => ins.id !== id),
+    }));
+  }, []);
 
   // ══════════════════════════════════════════
   // COVER ART & WATERMARK (with clear handlers)
@@ -998,9 +1171,9 @@ export default function App() {
       }
     }
 
-    const startTime = cfg.exportStart || 0;
-    const endTime = cfg.exportEnd || audioDuration || 30;
-    const duration = Math.max(1, endTime - startTime);
+    const timing = getEffectiveExportDuration(cfg, audioDuration);
+    const startTime = timing.exportStart;
+    const duration = timing.effectiveDuration;
     const fadeInDur = Math.max(0, cfg.exportFadeIn || 0);
     const fadeOutDur = Math.max(0, cfg.exportFadeOut || 0);
 
@@ -1018,14 +1191,22 @@ export default function App() {
     const useOffline = window.electronAPI?.isElectron && (cfg.exportMode || 'offline') === 'offline';
     if (useOffline) {
       // Silent export: stop any preview playback first
+      clearTimeout(ttsDelayTimerRef.current);
       audio.pause();
       window.speechSynthesis.cancel();
       hookVoiceRef.current?.pause();
       setIsPlaying(false);
 
       let ttsBlobUrl = null;
-      if (cfg.showHookIntro && cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs') {
-        ttsBlobUrl = await generateElevenLabsVoice();
+      let ttsDelaySec = 0;
+      const scope = cfg.ttsScope || 'hook';
+      const ttsActive = cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs' && (scope !== 'hook' || cfg.showHookIntro);
+      if (ttsActive) {
+        const scriptInfo = getTtsScriptInfo(cfg);
+        if (scriptInfo.text) {
+          ttsBlobUrl = await generateElevenLabsVoice(cfg);
+          ttsDelaySec = scriptInfo.delaySec || 0;
+        }
       }
 
       await offlineExporterRef.current.runExport({
@@ -1039,7 +1220,9 @@ export default function App() {
         bgPath: bgPathRef.current,
         gameplayVideo: gameplayVideoRef.current,
         gameplayPath: gameplayPathRef.current,
+        brollMedia: brollMediaRef.current,
         ttsBlobUrl,
+        ttsDelaySec,
         outputPath: opts.outputPath || null,
       }, {
         onProgress: (p) => setExportProgress(p),
@@ -1397,7 +1580,20 @@ export default function App() {
         );
       }
     }
-  }, [handleLoadAudio, handleLoadCover, handleLoadBackground, handleLoadGameplay, handleLoadWatermark]);
+    const savedBrolls = proj?.config?.brollInserts;
+    if (Array.isArray(savedBrolls) && savedBrolls.length > 0) {
+      for (const ins of savedBrolls) {
+        if (!ins?.filePath) continue;
+        const res = await window.electronAPI.readFile(ins.filePath);
+        if (res.success) {
+          handleAddBroll(
+            new File([res.data], res.name || ins.name || 'broll', { type: guessMimeFromName(res.name || ins.name) }),
+            { ...ins, mediaOnly: true }
+          );
+        }
+      }
+    }
+  }, [handleLoadAudio, handleLoadCover, handleLoadBackground, handleLoadGameplay, handleLoadWatermark, handleAddBroll]);
 
   const handleSaveProject = useCallback(async () => {
     if (!window.electronAPI?.isElectron) return;
@@ -2361,6 +2557,9 @@ export default function App() {
         onOpenApiKeys={() => setShowApiKeys(true)}
         onGenerateElevenLabs={generateElevenLabsVoice}
         hookTTSError={hookTTSError}
+        onAddBroll={handleAddBroll}
+        onUpdateBroll={handleUpdateBroll}
+        onRemoveBroll={handleRemoveBroll}
         onGenerateAnecdotes={handleGenerateAnecdotes}
         anecdotesLoading={anecdotesLoading}
         anecdotesError={anecdotesError}

@@ -7,6 +7,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { createOfflineAudioFFT } from './OfflineAudioFFT';
+import { getEffectiveExportDuration } from './timelineUtils';
 
 function blobToArrayBufferSafe(blob) {
   // FileReader is rock-solid in Electron 28 (avoids blob.arrayBuffer instability)
@@ -64,7 +65,9 @@ export function createOfflineExporter() {
       bgPath,
       gameplayVideo,
       gameplayPath,
+      brollMedia = {},
       ttsBlobUrl = null,
+      ttsDelaySec = 0,
       outputPath: presetOutputPath = null,
     } = params;
 
@@ -85,9 +88,9 @@ export function createOfflineExporter() {
     const quality = config.exportQuality || 'high';
     const encoder = config.exportEncoder || 'auto';
     const fps = 60;
-    const startTime = config.exportStart || 0;
-    const endTime = config.exportEnd || audioDuration || 30;
-    const duration = Math.max(1, endTime - startTime);
+    const timing = getEffectiveExportDuration(config, audioDuration);
+    const startTime = timing.exportStart;
+    const duration = timing.effectiveDuration;
     const totalFrames = Math.max(1, Math.round(duration * fps));
     const fadeIn = Math.max(0, config.exportFadeIn || 0);
     const fadeOut = Math.max(0, config.exportFadeOut || 0);
@@ -99,6 +102,7 @@ export function createOfflineExporter() {
     let ffmpegStarted = false;
     let swappedBg = false;
     let swappedGp = false;
+    let swappedBroll = false;
 
     try {
       // 1. Ask user for destination BEFORE heavy work (unless batch provided outputPath)
@@ -252,6 +256,49 @@ export function createOfflineExporter() {
 
       if (cancelled) throw new Error('Cancelled');
 
+      // 5b. Open sequential FFmpeg RGBA readers for B-roll video inserts
+      const brollReaders = []; // { id, readerId, frameBuf, start, end }
+      const exportBrollMap = { ...brollMedia };
+      const brollInserts = Array.isArray(config.brollInserts) ? config.brollInserts : [];
+      for (let i = 0; i < brollInserts.length; i++) {
+        const ins = brollInserts[i];
+        if (!ins || ins.type !== 'video' || !ins.filePath) continue;
+        // Pause preview <video> element if any
+        const prevEl = brollMedia[ins.id];
+        if (prevEl && typeof prevEl.pause === 'function') {
+          try { prevEl.pause(); } catch (_) {}
+        }
+        const bw = ins.mode === 'fullscreen' ? 540 : 640;
+        const bh = ins.mode === 'fullscreen' ? 960 : 380;
+        const readerId = `broll_${i}`;
+        const res = await window.electronAPI.offlineExportOpenVideo({
+          id: readerId,
+          videoPath: ins.filePath,
+          trimStart: ins.trimStart || 0,
+          trimEnd: 0,
+          width: bw,
+          height: bh,
+          fps: videoFps,
+        });
+        if (res.success) {
+          const frameBuf = createFrameCanvas(bw, bh);
+          exportBrollMap[ins.id] = frameBuf.canvas;
+          brollReaders.push({
+            id: ins.id,
+            readerId,
+            frameBuf,
+            start: Math.max(0, Number(ins.startTime) || 0),
+            end: Math.max(0, Number(ins.startTime) || 0) + Math.max(0.2, Number(ins.duration) || 2),
+          });
+        }
+      }
+      if (brollReaders.length > 0 && renderer.setBrollMedia) {
+        renderer.setBrollMedia(exportBrollMap);
+        swappedBroll = true;
+      }
+
+      if (cancelled) throw new Error('Cancelled');
+
       // 6. Start FFmpeg output encoder process
       const startRes = await window.electronAPI.offlineExportStart({
         outputPath,
@@ -267,6 +314,9 @@ export function createOfflineExporter() {
         fadeOut,
         ttsPath,
         ttsDuration,
+        ttsDelaySec,
+        autoDucking: config.autoDucking !== false,
+        duckingDb: config.duckingDb ?? -14,
         tempFilesToClean,
       });
 
@@ -350,11 +400,14 @@ export function createOfflineExporter() {
 
         // Advance sequential FFmpeg video decoders at 30fps (every 2nd output frame)
         if (f % 2 === 0) {
+          const reads = [];
           if (bgReaderId === 'shared') {
-            const raw = await window.electronAPI.offlineExportReadVideoFrame('shared');
-            if (raw) bgFrameBuf.putRgba(raw);
+            reads.push(
+              window.electronAPI.offlineExportReadVideoFrame('shared').then(raw => {
+                if (raw) bgFrameBuf.putRgba(raw);
+              })
+            );
           } else {
-            const reads = [];
             if (bgReaderId) {
               reads.push(
                 window.electronAPI.offlineExportReadVideoFrame(bgReaderId).then(raw => {
@@ -369,8 +422,19 @@ export function createOfflineExporter() {
                 })
               );
             }
-            if (reads.length > 0) await Promise.all(reads);
           }
+          // Only advance B-roll video decoders while active in their [start, end] window
+          for (let bi = 0; bi < brollReaders.length; bi++) {
+            const br = brollReaders[bi];
+            if (elapsed >= br.start - 0.05 && elapsed <= br.end + 0.05) {
+              reads.push(
+                window.electronAPI.offlineExportReadVideoFrame(br.readerId).then(raw => {
+                  if (raw) br.frameBuf.putRgba(raw);
+                })
+              );
+            }
+          }
+          if (reads.length > 0) await Promise.all(reads);
         }
 
         // Render frame onto 1080×1920 canvas
@@ -436,6 +500,7 @@ export function createOfflineExporter() {
       try { await window.electronAPI.offlineExportCloseVideos(); } catch (_) {}
       if (swappedBg && bgVideo) renderer.setBackgroundVideo(bgVideo);
       if (swappedGp && gameplayVideo) renderer.setGameplayVideo(gameplayVideo);
+      if (swappedBroll && renderer.setBrollMedia) renderer.setBrollMedia(brollMedia);
       if (offlineStarted) {
         renderer.endOfflineExport();
       }

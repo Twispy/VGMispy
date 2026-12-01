@@ -1,6 +1,7 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import { STYLE_TEMPLATES } from '../styleTemplates';
 import { randomHook } from '../hookLibrary';
+import { getEffectiveExportDuration } from '../engine/timelineUtils';
 
 // ══════════════════════════════════════════
 // SHARED STYLES
@@ -378,6 +379,7 @@ export default function ControlPanel({
   onSaveProject, onLoadProject, recentProjects, onLoadFromPath,
   onOpenApiKeys,
   onGenerateElevenLabs, hookTTSError,
+  onAddBroll, onUpdateBroll, onRemoveBroll,
   onGenerateAnecdotes, anecdotesLoading, anecdotesError,
   onGenerateMetadata, metadataLoading, metadataError, metadataResult, onSaveMetadata, onCopyMetadata,
   onGenerateHooks, hookSuggestions, hookSuggestLoading, hookSuggestError, onPickHook,
@@ -389,6 +391,7 @@ export default function ControlPanel({
   const bgInputRef = useRef(null);
   const gameplayInputRef = useRef(null);
   const watermarkInputRef = useRef(null);
+  const brollInputRef = useRef(null);
   const fxTimeInputRef = useRef(null);
   const fxDurInputRef = useRef(null);
 
@@ -448,7 +451,8 @@ export default function ControlPanel({
     config.anthropicApiKey
   );
 
-  const exportDurSec = Math.max(1, Math.round((config.exportEnd || audioDuration || 30) - (config.exportStart || 0)));
+  const exportTiming = getEffectiveExportDuration(config, audioDuration);
+  const exportDurSec = Math.max(1, Math.round(exportTiming.effectiveDuration));
 
   return (
     <div style={panelStyle}>
@@ -463,6 +467,8 @@ export default function ControlPanel({
         onChange={e => { if (e.target.files[0]) onLoadGameplay(e.target.files[0]); e.target.value = ''; }} />
       <input ref={watermarkInputRef} type="file" accept="image/png,image/webp,image/svg+xml" hidden
         onChange={e => { if (e.target.files[0]) onLoadWatermark(e.target.files[0]); e.target.value = ''; }} />
+      <input ref={brollInputRef} type="file" accept="image/*,video/*,.mp4,.webm,.mkv,.mov,.avi,.m4v,.jpg,.jpeg,.png,.webp,.gif" hidden
+        onChange={e => { if (e.target.files[0]) onAddBroll?.(e.target.files[0]); e.target.value = ''; }} />
 
       {/* ══════════════════════════════════════ */}
       {/* COMPACT HEADER */}
@@ -475,7 +481,7 @@ export default function ControlPanel({
               <span style={{
                 fontSize: 9, fontFamily: "'Space Mono', monospace", fontWeight: 700,
                 padding: '1px 5px', borderRadius: 4, background: `${accent}22`, color: accent,
-              }}>v1.5</span>
+              }}>v1.6</span>
             </div>
           </div>
 
@@ -1174,6 +1180,102 @@ export default function ControlPanel({
             </div>
           </div>
 
+          {/* B-roll Visual Inserts */}
+          <div style={cardBlock}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={blockTitle(accent)}>Inserts visuels (B-roll)</div>
+              <span style={{ fontSize: 10, color: 'rgba(241,240,245,0.4)', fontFamily: "'Space Mono', monospace" }}>
+                {(config.brollInserts || []).length} actif{(config.brollInserts || []).length > 1 ? 's' : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => brollInputRef.current?.click()}
+              style={{
+                width: '100%', padding: '8px 10px', borderRadius: 8, cursor: 'pointer',
+                border: `1px dashed ${accent}60`, background: `${accent}14`, color: accent,
+                fontSize: 11.5, fontWeight: 700,
+              }}
+            >
+              🎞️ + Ajouter une image ou vidéo B-roll
+            </button>
+
+            {(config.brollInserts || []).length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {(config.brollInserts || []).map((ins) => (
+                  <div key={ins.id} style={{
+                    padding: '8px 9px', borderRadius: 8, background: 'rgba(255,255,255,0.03)',
+                    border: '1px solid rgba(255,255,255,0.08)', display: 'flex', flexDirection: 'column', gap: 6,
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontSize: 13 }}>{ins.type === 'video' ? '🎬' : '🖼️'}</span>
+                      <span style={{
+                        flex: 1, fontSize: 11, fontWeight: 600, color: '#f1f0f5',
+                        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                      }} title={ins.name}>{ins.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveBroll?.(ins.id)}
+                        style={{
+                          width: 22, height: 22, borderRadius: 5, fontSize: 11, cursor: 'pointer',
+                          background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', color: '#f87171',
+                        }}
+                      >×</button>
+                    </div>
+                    <div style={{ display: 'flex', gap: 5, alignItems: 'flex-end' }}>
+                      <div style={{ flex: 1 }}>
+                        <div style={labelStyle}>Début (s)</div>
+                        <input
+                          type="number" min="0" step="0.1" value={ins.startTime ?? 0}
+                          onChange={e => onUpdateBroll?.(ins.id, { startTime: Math.max(0, parseFloat(e.target.value) || 0) })}
+                          style={{ ...inputStyle, padding: '5px 7px', fontSize: 11.5 }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        title="Placer au moment actuel de lecture"
+                        onClick={() => {
+                          const rel = Math.max(0, Math.round(((getCurrentAudioTime?.() || 0) - (config.exportStart || 0)) * 10) / 10);
+                          onUpdateBroll?.(ins.id, { startTime: rel });
+                        }}
+                        style={{
+                          padding: '6px 7px', borderRadius: 7, fontSize: 10, fontWeight: 700, cursor: 'pointer',
+                          border: `1px solid ${accent}45`, background: `${accent}18`, color: accent,
+                        }}
+                      >⏱</button>
+                      <div style={{ flex: 1 }}>
+                        <div style={labelStyle}>Durée (s)</div>
+                        <input
+                          type="number" min="0.2" max="30" step="0.1" value={ins.duration ?? 2.5}
+                          onChange={e => onUpdateBroll?.(ins.id, { duration: Math.max(0.2, parseFloat(e.target.value) || 2) })}
+                          style={{ ...inputStyle, padding: '5px 7px', fontSize: 11.5 }}
+                        />
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      {[{ k: 'card', l: '🃏 Cadre sur vinyle' }, { k: 'fullscreen', l: '🖥️ Plein écran' }].map(m => {
+                        const active = (ins.mode || 'card') === m.k;
+                        return (
+                          <button
+                            key={m.k}
+                            type="button"
+                            onClick={() => onUpdateBroll?.(ins.id, { mode: m.k })}
+                            style={{
+                              flex: 1, padding: '5px 4px', borderRadius: 6, fontSize: 10, fontWeight: 600, cursor: 'pointer',
+                              border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
+                              background: active ? `${accent}20` : 'rgba(255,255,255,0.025)',
+                              color: active ? accent : 'rgba(241,240,245,0.6)',
+                            }}
+                          >{m.l}</button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Collapsible advanced fine-tuning sections */}
           <SubAccordion title="🌄 Réglages de l’arrière-plan" accentColor={accent} badge={bgDuration > 0 ? 'Vidéo' : undefined}>
             <div style={{ display: 'flex', gap: 8 }}>
@@ -1283,7 +1385,7 @@ export default function ControlPanel({
               <div style={{ display: 'flex', gap: 8 }}>
                 <Slider accentColor={accent} lbl="Durée" value={config.hookDuration || 5} min={2} max={12} step={0.5} suffix="s"
                   onChange={e => set('hookDuration', parseFloat(e.target.value))} />
-                <Slider accentColor={accent} lbl="Fond noir" value={Math.round((config.hookOverlayOpacity ?? 0.85) * 100)} min={0} max={100} step={5} suffix="%"
+                <Slider accentColor={accent} lbl="Voile haut" value={Math.round((config.hookOverlayOpacity ?? 0.35) * 100)} min={0} max={100} step={5} suffix="%"
                   onChange={e => set('hookOverlayOpacity', parseInt(e.target.value) / 100)} />
               </div>
 
@@ -1320,32 +1422,71 @@ export default function ControlPanel({
 
               <Toggle accentColor={accent} label="🎮 Révélation du nom du jeu" value={config.showHookGameName !== false} onChange={v => set('showHookGameName', v)} />
               <Toggle accentColor={accent} label="📅 Compteur nostalgie (« X years ago »)" value={config.showHookNostalgia !== false} onChange={v => set('showHookNostalgia', v)} />
-              <Slider accentColor={accent} lbl="Taille du texte" value={config.hookTextFontSize ?? 42} min={20} max={80} step={2} suffix="px"
+              <Slider accentColor={accent} lbl="Taille du texte" value={config.hookTextFontSize ?? 58} min={24} max={96} step={2} suffix="px"
                 onChange={e => set('hookTextFontSize', parseInt(e.target.value))} />
             </>)}
           </div>
 
-          {config.showHookIntro && (
-            <div style={cardBlock}>
-              <div style={blockTitle(accent)}>Voix off (TTS)</div>
-              <Toggle accentColor={accent} label="Activer la synthèse vocale" value={config.hookTTS || false} onChange={v => set('hookTTS', v)} />
+          {/* Voiceover ElevenLabs / TTS + FFmpeg sidechain auto-ducking (always available) */}
+          <div style={cardBlock}>
+            <div style={blockTitle(accent)}>Voix off (ElevenLabs / TTS)</div>
+            <Toggle accentColor={accent} label="Activer la voix off" value={config.hookTTS || false} onChange={v => set('hookTTS', v)}
+              hint="Auto-ducking FFmpeg (-12 à -15 dB quand la voix parle)" />
 
-              {config.hookTTS && (<>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {[{ k: 'elevenlabs', l: '⚡ ElevenLabs (Exporté)' }, { k: 'system', l: '🖥 Système (Aperçu)' }].map(p => {
-                    const active = (config.hookTTSProvider || 'system') === p.k;
+            {config.hookTTS && (<>
+              <div>
+                <div style={labelStyle}>Texte lu par la voix off</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
+                  {[
+                    { k: 'hook', l: 'Hook' },
+                    { k: 'subtitles', l: 'Sous-titres' },
+                    { k: 'both', l: 'Les deux' },
+                  ].map(sc => {
+                    const active = (config.ttsScope || 'hook') === sc.k;
                     return (
-                      <button key={p.k} onClick={() => set('hookTTSProvider', p.k)} style={{
-                        flex: 1, padding: '6px 4px', borderRadius: 7, fontSize: 10.5, fontWeight: 600, cursor: 'pointer',
+                      <button key={sc.k} type="button" onClick={() => set('ttsScope', sc.k)} style={{
+                        padding: '5px 3px', borderRadius: 6, fontSize: 10, fontWeight: 600, cursor: 'pointer',
                         border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
-                        background: active ? `${accent}20` : 'rgba(255,255,255,0.03)',
-                        color: active ? accent : 'rgba(241,240,245,0.55)',
-                      }}>{p.l}</button>
+                        background: active ? `${accent}20` : 'rgba(255,255,255,0.025)',
+                        color: active ? accent : 'rgba(241,240,245,0.6)',
+                      }}>{sc.l}</button>
                     );
                   })}
                 </div>
+              </div>
 
-                {(config.hookTTSProvider || 'system') === 'system' ? (<>
+              <Toggle
+                accentColor={accent}
+                label="Auto-ducking musique (FFmpeg)"
+                value={config.autoDucking !== false}
+                onChange={v => set('autoDucking', v)}
+                hint="Baisse la musique pendant la voix, remonte sur le drop"
+              />
+              {config.autoDucking !== false && (
+                <Slider
+                  accentColor={accent}
+                  lbl="Atténuation musique"
+                  value={config.duckingDb ?? -14}
+                  min={-18} max={-8} step={1} suffix=" dB"
+                  onChange={e => set('duckingDb', parseInt(e.target.value))}
+                />
+              )}
+
+              <div style={{ display: 'flex', gap: 6 }}>
+                {[{ k: 'elevenlabs', l: '⚡ ElevenLabs (Exporté)' }, { k: 'system', l: '🖥 Système (Aperçu)' }].map(p => {
+                  const active = (config.hookTTSProvider || 'elevenlabs') === p.k;
+                  return (
+                    <button key={p.k} onClick={() => set('hookTTSProvider', p.k)} style={{
+                      flex: 1, padding: '6px 4px', borderRadius: 7, fontSize: 10.5, fontWeight: 600, cursor: 'pointer',
+                      border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
+                      background: active ? `${accent}20` : 'rgba(255,255,255,0.03)',
+                      color: active ? accent : 'rgba(241,240,245,0.55)',
+                    }}>{p.l}</button>
+                  );
+                })}
+              </div>
+
+              {(config.hookTTSProvider || 'elevenlabs') === 'system' ? (<>
                   <div style={{ fontSize: 10, color: '#fde68a', lineHeight: 1.35 }}>
                     ⚠️ La voix système fonctionne en prévisualisation mais n’est pas enregistrée dans le MP4 (choisis ElevenLabs pour l’export).
                   </div>
@@ -1416,7 +1557,6 @@ export default function ControlPanel({
                 </>)}
               </>)}
             </div>
-          )}
 
           {/* Independent CapCut subtitles — available with OR without Hook Intro */}
           <div style={cardBlock}>
@@ -1453,10 +1593,27 @@ export default function ControlPanel({
               )}
 
               <div style={{ display: 'flex', gap: 8 }}>
-                <Slider accentColor={accent} lbl="Durée totale" value={config.afterHookDuration ?? 4} min={1} max={30} step={0.5} suffix="s"
+                <Slider accentColor={accent} lbl="Durée de base" value={config.afterHookDuration ?? 4} min={1} max={30} step={0.5} suffix="s"
                   onChange={e => set('afterHookDuration', parseFloat(e.target.value))} />
                 <Slider accentColor={accent} lbl="Taille" value={config.afterHookFontSize ?? 44} min={20} max={90} step={2} suffix="px"
                   onChange={e => set('afterHookFontSize', parseFloat(e.target.value))} />
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Slider
+                  accentColor={accent}
+                  lbl="Vitesse mots"
+                  value={Math.round((config.afterHookSpeed ?? 1.25) * 100)}
+                  min={75} max={200} step={5} suffix="%"
+                  onChange={e => set('afterHookSpeed', parseInt(e.target.value) / 100)}
+                />
+                <Slider
+                  accentColor={accent}
+                  lbl="Marge fin"
+                  value={config.afterHookEndPadding ?? 1.35}
+                  min={0} max={2.5} step={0.15} suffix="s"
+                  onChange={e => set('afterHookEndPadding', parseFloat(e.target.value))}
+                />
               </div>
 
                 {/* CapCut animation style */}
@@ -1549,6 +1706,53 @@ export default function ControlPanel({
                 border: `1px dashed ${accent}45`, color: 'rgba(241,240,245,0.6)', fontSize: 10.5, cursor: 'pointer',
               }}>+ Ajouter une ligne</button>
             </>)}
+          </div>
+
+          {/* Final Question / CTA block (last 2s of video) */}
+          <div style={cardBlock}>
+            <div style={blockTitle(accent)}>Question finale / CTA</div>
+            <textarea
+              style={textareaStyle}
+              rows={2}
+              value={config.outroCtaText || ''}
+              onChange={e => set('outroCtaText', e.target.value)}
+              placeholder="Laisse vide pour désactiver. Ex : Tu reconnais ce jeu ? Dis-le en commentaire 👇"
+            />
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {[
+                'Tu reconnais ce jeu ? 👇',
+                'Quelle OST tu veux ensuite ? 🎵',
+                'Note cette OST sur 10 ! 🔥',
+                'Ton meilleur souvenir sur ce jeu ? 💬',
+              ].map((preset, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => set('outroCtaText', preset)}
+                  style={{
+                    padding: '4px 7px', borderRadius: 6, fontSize: 10, cursor: 'pointer',
+                    border: '1px solid rgba(255,255,255,0.09)', background: 'rgba(255,255,255,0.03)',
+                    color: 'rgba(241,240,245,0.72)',
+                  }}
+                >{preset}</button>
+              ))}
+            </div>
+            {(config.outroCtaText || '').trim() && (
+              <>
+                <Slider
+                  accentColor={accent}
+                  lbl="Durée d’affichage en fin de vidéo"
+                  value={config.outroCtaDuration ?? 2.0}
+                  min={1.5} max={4.0} step={0.5} suffix="s"
+                  onChange={e => set('outroCtaDuration', parseFloat(e.target.value))}
+                />
+                {exportTiming.extendedBy > 0.05 && (
+                  <div style={{ fontSize: 10, color: '#4ade80', lineHeight: 1.35 }}>
+                    ✓ Durée totale étendue automatiquement à {exportTiming.effectiveDuration.toFixed(1)}s (+{exportTiming.extendedBy.toFixed(1)}s) pour ne rien couper.
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </>)}
 
