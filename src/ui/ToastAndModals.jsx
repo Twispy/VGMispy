@@ -146,7 +146,6 @@ export function ApiKeysModal({ open, onClose, config, onConfigChange }) {
 
   const hasIgdb = Boolean((config.twitchClientId || '').trim() && (config.twitchClientSecret || '').trim());
   const hasEl = Boolean((config.elevenLabsKey || '').trim());
-  const hasClaude = Boolean((config.anthropicApiKey || '').trim());
 
   return (
     <div style={overlayStyle} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -193,22 +192,6 @@ export function ApiKeysModal({ open, onClose, config, onConfigChange }) {
           </div>
           <input style={inputStyle} type="password" value={config.elevenLabsKey || ''}
             onChange={e => set('elevenLabsKey', e.target.value.trim())} placeholder="Clé API ElevenLabs..." />
-        </div>
-
-        {/* Anthropic */}
-        <div style={{
-          padding: 12, borderRadius: 10, background: 'rgba(255,255,255,0.025)',
-          border: '1px solid rgba(255,255,255,0.07)', display: 'flex', flexDirection: 'column', gap: 8,
-        }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div style={{ fontSize: 12, fontWeight: 700 }}>✨ Assistant IA Anthropic (Claude)</div>
-            <StatusBadge ok={hasClaude} />
-          </div>
-          <div style={{ fontSize: 10, color: 'rgba(241,240,245,0.45)' }}>
-            console.anthropic.com — génère des hooks, anecdotes et métadonnées d’upload (titre/hashtags).
-          </div>
-          <input style={inputStyle} type="password" value={config.anthropicApiKey || ''}
-            onChange={e => set('anthropicApiKey', e.target.value.trim())} placeholder="sk-ant-..." />
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

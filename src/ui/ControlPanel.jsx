@@ -385,9 +385,6 @@ export default function ControlPanel({
   onOpenApiKeys,
   onGenerateElevenLabs, hookTTSError, ttsSync,
   onAddBroll, onUpdateBroll, onRemoveBroll,
-  onGenerateAnecdotes, anecdotesLoading, anecdotesError,
-  onGenerateMetadata, metadataLoading, metadataError, metadataResult, onSaveMetadata, onCopyMetadata,
-  onGenerateHooks, hookSuggestions, hookSuggestLoading, hookSuggestError, onPickHook,
   exportQueue, queueRunning, queueProgress, onAddToQueue, onRemoveFromQueue, onRunQueue,
   onSearchGame, gameSearchResults, gameSearchError, onSelectGame,
 }) {
@@ -461,8 +458,7 @@ export default function ControlPanel({
 
   const hasAnyKey = Boolean(
     (config.twitchClientId && config.twitchClientSecret) ||
-    config.elevenLabsKey ||
-    config.anthropicApiKey
+    config.elevenLabsKey
   );
 
   const exportTiming = getEffectiveExportDuration(config, audioDuration, ttsSync);
@@ -509,7 +505,7 @@ export default function ControlPanel({
             {recentProjects?.length > 0 && (
               <button title="Projets récents" onClick={() => { setShowRecent(v => !v); setShowShortcuts(false); }} style={iconBtnStyle(showRecent, accent)}>🕐</button>
             )}
-            <button title="Clés API (IGDB, ElevenLabs, Claude)" onClick={onOpenApiKeys} style={iconBtnStyle(false, accent)}>
+            <button title="Clés API (IGDB, ElevenLabs)" onClick={onOpenApiKeys} style={iconBtnStyle(false, accent)}>
               ⚙
               {hasAnyKey && (
                 <span style={{
@@ -1747,29 +1743,11 @@ export default function ControlPanel({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <textarea style={textareaStyle} rows={2} value={config.hookText || 'You forgot this masterpiece...'}
                     onChange={e => set('hookText', e.target.value)} placeholder="Ex : You forgot this masterpiece..." />
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button onClick={() => set('hookText', randomHook(config.hookText))} style={{
-                      flex: 1, padding: '6px 0', borderRadius: 6, cursor: 'pointer',
-                      border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.04)',
-                      color: 'rgba(241,240,245,0.75)', fontSize: 10.5, fontWeight: 600,
-                    }}>🎲 Aléatoire (gratuit)</button>
-                    <button onClick={onGenerateHooks} disabled={hookSuggestLoading} style={{
-                      flex: 1, padding: '6px 0', borderRadius: 6, cursor: hookSuggestLoading ? 'wait' : 'pointer',
-                      border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 10.5, fontWeight: 700,
-                    }}>{hookSuggestLoading ? '⏳ Génération…' : '✨ Idées IA'}</button>
-                  </div>
-                  {hookSuggestError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{hookSuggestError}</div>}
-                  {hookSuggestions && hookSuggestions.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      {hookSuggestions.map((h, i) => (
-                        <button key={i} onClick={() => onPickHook(h)} style={{
-                          textAlign: 'left', padding: '6px 9px', borderRadius: 6, cursor: 'pointer',
-                          border: '1px solid rgba(255,255,255,0.1)', background: 'rgba(255,255,255,0.03)',
-                          color: 'rgba(241,240,245,0.8)', fontSize: 11,
-                        }}>{h}</button>
-                      ))}
-                    </div>
-                  )}
+                  <button onClick={() => set('hookText', randomHook(config.hookText))} style={{
+                    width: '100%', padding: '6px 0', borderRadius: 6, cursor: 'pointer',
+                    border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.04)',
+                    color: 'rgba(241,240,245,0.75)', fontSize: 10.5, fontWeight: 600,
+                  }}>🎲 Phrase d’accroche aléatoire</button>
                 </div>
               )}
 
@@ -1995,12 +1973,6 @@ export default function ControlPanel({
                   🎙️ <strong>Synchro mot-à-mot ElevenLabs active</strong> : chaque mot s’allume exactement quand la voix le prononce ({exportTiming.sub.speakSpan.toFixed(1)}s + {exportTiming.sub.endPadding.toFixed(2)}s de marge).
                 </div>
               )}
-              <button onClick={onGenerateAnecdotes} disabled={anecdotesLoading} style={{
-                padding: '7px 0', borderRadius: 7, cursor: anecdotesLoading ? 'wait' : 'pointer',
-                border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 11, fontWeight: 700,
-              }}>{anecdotesLoading ? '⏳ Génération…' : '✨ Générer des anecdotes sur le jeu (IA)'}</button>
-              {anecdotesError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{anecdotesError}</div>}
-
               {config.showHookIntro && (
                 <Toggle
                   accentColor={accent}
@@ -2822,32 +2794,6 @@ export default function ControlPanel({
                 ? `⏳ Export ${(queueProgress?.index ?? 0) + 1}/${queueProgress?.total} — ${queueProgress?.name}`
                 : `▶ Lancer la file (${exportQueue.length})`}
             </button>
-          </SubAccordion>
-
-          <SubAccordion title="📝 Métadonnées d’upload (IA)" accentColor={accent}>
-            <button onClick={onGenerateMetadata} disabled={metadataLoading} style={{
-              padding: '7px 0', borderRadius: 7, cursor: metadataLoading ? 'wait' : 'pointer',
-              border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 11, fontWeight: 700,
-            }}>{metadataLoading ? '⏳ Génération…' : '✨ Générer titre, description & hashtags'}</button>
-            {metadataError && <div style={{ fontSize: 10.5, color: '#f87171' }}>{metadataError}</div>}
-            {metadataResult && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <textarea style={{ ...inputStyle, minHeight: 34 }} value={metadataResult.title} readOnly />
-                <textarea style={{ ...inputStyle, minHeight: 58 }} value={metadataResult.description} readOnly />
-                <textarea style={{ ...inputStyle, minHeight: 42 }} value={(metadataResult.hashtags || []).join(' ')} readOnly />
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button onClick={onCopyMetadata} style={{
-                    flex: 1, padding: '6px 0', borderRadius: 6, cursor: 'pointer',
-                    border: `1px solid ${accent}45`, background: `${accent}18`, color: accent, fontSize: 10.5, fontWeight: 700,
-                  }}>📋 Copier</button>
-                  <button onClick={onSaveMetadata} style={{
-                    flex: 1, padding: '6px 0', borderRadius: 6, cursor: 'pointer',
-                    border: '1px solid rgba(255,255,255,0.14)', background: 'rgba(255,255,255,0.05)',
-                    color: 'rgba(241,240,245,0.8)', fontSize: 10.5, fontWeight: 600,
-                  }}>💾 Enregistrer .txt</button>
-                </div>
-              </div>
-            )}
           </SubAccordion>
         </>)}
         </div>

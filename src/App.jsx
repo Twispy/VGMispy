@@ -9,10 +9,6 @@ import { createExporter } from './engine/VideoExporter';
 import { createOfflineExporter } from './engine/OfflineExporter';
 import { findBestHighlight } from './engine/highlightDetector';
 import { getExportWarnings } from './engine/exportChecklist';
-import Anthropic from '@anthropic-ai/sdk';
-import { generateAnecdotes } from './engine/anecdoteGenerator';
-import { generateMetadata, formatMetadataText } from './engine/metadataGenerator';
-import { generateHooks } from './engine/hookGenerator';
 import { extractPaletteFromSrc, buildPaletteFromAccent } from './engine/paletteExtractor';
 import { getSubtitleTiming, getEffectiveExportDuration } from './engine/timelineUtils';
 import { base64ToBlob, buildTtsSegments, parseElevenLabsAlignment } from './engine/ttsAlignment';
@@ -27,13 +23,6 @@ import {
   buildProjectBaseName,
 } from './engine/thumbnailUtils';
 
-// ── Turns an Anthropic SDK error into a short, user-facing French message ──
-function describeAnthropicError(e) {
-  if (e instanceof Anthropic.AuthenticationError) return 'Clé API Anthropic invalide.';
-  if (e instanceof Anthropic.RateLimitError) return 'Limite de requêtes atteinte — réessaie dans un instant.';
-  if (e instanceof Anthropic.APIError) return `Erreur API (${e.status}) : ${e.message}`;
-  return e.message || 'Erreur inconnue';
-}
 export { STYLE_TEMPLATES } from './styleTemplates';
 
 // Keys kept strictly in localStorage — never written to project .json / autosave
@@ -136,7 +125,6 @@ const DEFAULT_CONFIG = {
   hookTTSStability: 0.5,
   hookTTSSimilarity: 0.75,
   elevenLabsKey: '',
-  anthropicApiKey: '',
   watermarkEnabled: false,
   watermarkOpacity: 0.8,
   watermarkSize: 120,
@@ -321,9 +309,8 @@ export default function App() {
       elevenLabsKey:     localStorage.getItem('cred_elevenLabsKey')     || '',
       twitchClientId:    localStorage.getItem('cred_twitchClientId')    || '',
       twitchClientSecret:localStorage.getItem('cred_twitchClientSecret')|| '',
-      anthropicApiKey:   localStorage.getItem('cred_anthropicApiKey')   || '',
     };
-    if (saved.elevenLabsKey || saved.twitchClientId || saved.twitchClientSecret || saved.anthropicApiKey) {
+    if (saved.elevenLabsKey || saved.twitchClientId || saved.twitchClientSecret) {
       setConfig(prev => ({ ...prev, ...saved }));
     }
   }, []);
@@ -332,8 +319,7 @@ export default function App() {
     if (config.elevenLabsKey     !== undefined) localStorage.setItem('cred_elevenLabsKey',      config.elevenLabsKey);
     if (config.twitchClientId    !== undefined) localStorage.setItem('cred_twitchClientId',     config.twitchClientId);
     if (config.twitchClientSecret!== undefined) localStorage.setItem('cred_twitchClientSecret', config.twitchClientSecret);
-    if (config.anthropicApiKey   !== undefined) localStorage.setItem('cred_anthropicApiKey',     config.anthropicApiKey);
-  }, [config.elevenLabsKey, config.twitchClientId, config.twitchClientSecret, config.anthropicApiKey]);
+  }, [config.elevenLabsKey, config.twitchClientId, config.twitchClientSecret]);
 
   // ══════════════════════════════════════════
   // INIT RENDERER
@@ -2051,130 +2037,7 @@ export default function App() {
     return () => clearTimeout(autosaveTimerRef.current);
   }, [config, audioName, coverName, bgName, gameImageName, gameplayName]);
 
-  // ══════════════════════════════════════════
-  // ANECDOTES (Claude API) — fills the after-hook subtitle lines
-  // ══════════════════════════════════════════
-  const [anecdotesLoading, setAnecdotesLoading] = useState(false);
-  const [anecdotesError, setAnecdotesError] = useState('');
-
-  const handleGenerateAnecdotes = useCallback(async () => {
-    const key = (config.anthropicApiKey || '').trim();
-    if (!key) {
-      setAnecdotesError('Clé API Anthropic manquante (Settings).');
-      return;
-    }
-    setAnecdotesLoading(true);
-    setAnecdotesError('');
-    try {
-      const lines = await generateAnecdotes(key, {
-        gameName: config.gameName,
-        gameStudio: config.gameStudio,
-        gameYear: config.gameYear,
-        trackTitle: config.trackTitle,
-        artist: config.artist,
-      });
-      if (lines.length > 0) {
-        setConfig(prev => ({ ...prev, afterHookEnabled: true, afterHookLines: lines }));
-      }
-    } catch (e) {
-      console.error('Anecdotes generation error:', e);
-      setAnecdotesError(describeAnthropicError(e));
-    } finally {
-      setAnecdotesLoading(false);
-    }
-  }, [config.anthropicApiKey, config.gameName, config.gameStudio, config.gameYear, config.trackTitle, config.artist]);
-
-  // ══════════════════════════════════════════
-  // UPLOAD METADATA (Claude API) — title / description / hashtags
-  // ══════════════════════════════════════════
-  const [metadataLoading, setMetadataLoading] = useState(false);
-  const [metadataError, setMetadataError] = useState('');
-  const [metadataResult, setMetadataResult] = useState(null);
-
-  const handleGenerateMetadata = useCallback(async () => {
-    const key = (config.anthropicApiKey || '').trim();
-    if (!key) {
-      setMetadataError('Clé API Anthropic manquante (Settings).');
-      return;
-    }
-    setMetadataLoading(true);
-    setMetadataError('');
-    try {
-      const data = await generateMetadata(key, {
-        gameName: config.gameName,
-        gameStudio: config.gameStudio,
-        gameYear: config.gameYear,
-        trackTitle: config.trackTitle,
-        artist: config.artist,
-      });
-      setMetadataResult(data);
-    } catch (e) {
-      console.error('Metadata generation error:', e);
-      setMetadataError(describeAnthropicError(e));
-    } finally {
-      setMetadataLoading(false);
-    }
-  }, [config.anthropicApiKey, config.gameName, config.gameStudio, config.gameYear, config.trackTitle, config.artist]);
-
-  const handleSaveMetadata = useCallback(async () => {
-    if (!metadataResult || !window.electronAPI?.isElectron) return;
-    const result = await window.electronAPI.saveMetadataText(
-      formatMetadataText(metadataResult),
-      `${buildProjectBaseName(config)}_metadata.txt`
-    );
-    if (result?.success) {
-      console.log('Metadata saved:', result.path);
-      addToast('Métadonnées enregistrées (.txt) !', 'success', {
-        actionLabel: '📂 Ouvrir',
-        onAction: () => window.electronAPI?.showInFolder?.(result.path),
-      });
-    }
-  }, [metadataResult, config, addToast]);
-
-  const handleCopyMetadata = useCallback(() => {
-    if (!metadataResult) return;
-    navigator.clipboard?.writeText(formatMetadataText(metadataResult)).then(() => {
-      addToast('Métadonnées copiées dans le presse-papiers !', 'success');
-    }).catch(() => {});
-  }, [metadataResult, addToast]);
-
   const getCurrentAudioTime = useCallback(() => audioRef.current?.currentTime || 0, []);
-
-  // ══════════════════════════════════════════
-  // HOOK SUGGESTIONS (Claude API)
-  // ══════════════════════════════════════════
-  const [hookSuggestions, setHookSuggestions] = useState(null);
-  const [hookSuggestLoading, setHookSuggestLoading] = useState(false);
-  const [hookSuggestError, setHookSuggestError] = useState('');
-
-  const handleGenerateHooks = useCallback(async () => {
-    const key = (config.anthropicApiKey || '').trim();
-    if (!key) {
-      setHookSuggestError('Clé API Anthropic manquante (Settings).');
-      return;
-    }
-    setHookSuggestLoading(true);
-    setHookSuggestError('');
-    try {
-      const hooks = await generateHooks(key, {
-        gameName: config.gameName,
-        gameStudio: config.gameStudio,
-        gameYear: config.gameYear,
-        trackTitle: config.trackTitle,
-        artist: config.artist,
-      });
-      setHookSuggestions(hooks);
-    } catch (e) {
-      console.error('Hook generation error:', e);
-      setHookSuggestError(describeAnthropicError(e));
-    } finally {
-      setHookSuggestLoading(false);
-    }
-  }, [config.anthropicApiKey, config.gameName, config.gameStudio, config.gameYear, config.trackTitle, config.artist]);
-
-  const handlePickHook = useCallback((text) => {
-    setConfig(prev => ({ ...prev, hookText: text }));
-  }, []);
 
   // ══════════════════════════════════════════
   // GAME SEARCH (IGDB via main process proxy — no CORS)
@@ -3038,20 +2901,6 @@ export default function App() {
         onAddBroll={handleAddBroll}
         onUpdateBroll={handleUpdateBroll}
         onRemoveBroll={handleRemoveBroll}
-        onGenerateAnecdotes={handleGenerateAnecdotes}
-        anecdotesLoading={anecdotesLoading}
-        anecdotesError={anecdotesError}
-        onGenerateMetadata={handleGenerateMetadata}
-        metadataLoading={metadataLoading}
-        metadataError={metadataError}
-        metadataResult={metadataResult}
-        onSaveMetadata={handleSaveMetadata}
-        onCopyMetadata={handleCopyMetadata}
-        onGenerateHooks={handleGenerateHooks}
-        hookSuggestions={hookSuggestions}
-        hookSuggestLoading={hookSuggestLoading}
-        hookSuggestError={hookSuggestError}
-        onPickHook={handlePickHook}
         exportQueue={exportQueue}
         queueRunning={queueRunning}
         queueProgress={queueProgress}
