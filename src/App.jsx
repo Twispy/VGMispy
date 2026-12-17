@@ -16,6 +16,16 @@ import { generateHooks } from './engine/hookGenerator';
 import { extractPaletteFromSrc, buildPaletteFromAccent } from './engine/paletteExtractor';
 import { getSubtitleTiming, getEffectiveExportDuration } from './engine/timelineUtils';
 import { base64ToBlob, buildTtsSegments, parseElevenLabsAlignment } from './engine/ttsAlignment';
+import { createOfflineAudioFFT } from './engine/OfflineAudioFFT';
+import {
+  DEFAULT_THUMBNAIL,
+  createDefaultSticker,
+  mergeThumbnailConfig,
+  buildSnapshotFromFftSample,
+  encodeThumbnailCanvas,
+  formatBytesCompact,
+  buildProjectBaseName,
+} from './engine/thumbnailUtils';
 
 // ── Turns an Anthropic SDK error into a short, user-facing French message ──
 function describeAnthropicError(e) {
@@ -34,6 +44,15 @@ function stripCredentials(cfg) {
   const copy = { ...cfg };
   for (const k of CREDENTIAL_KEYS) delete copy[k];
   return copy;
+}
+
+function mergeLoadedProjectConfig(prev, loaded) {
+  const clean = stripCredentials(loaded);
+  return {
+    ...prev,
+    ...clean,
+    thumbnail: mergeThumbnailConfig(clean.thumbnail),
+  };
 }
 
 function guessMimeFromName(name = '') {
@@ -58,6 +77,7 @@ const DEFAULT_CONFIG = {
   cardBorderColor: '#a78bfa',
   cardStyle: 'fullwidth',
   cardPositionY: 0.70,
+  cardTextScale: 1.0,
   showParticles: true,
   showBlob: true,
   showEqualizer: true,
@@ -140,6 +160,7 @@ const DEFAULT_CONFIG = {
   gameplayTrimEnd: 0,
   bgTrimStart: 0,
   bgTrimEnd: 0,
+  thumbnail: { ...DEFAULT_THUMBNAIL, stickers: [] },
 };
 
 // ── Parse a VGM rip filename into { gameName, trackTitle, artist, gameYear } ──
@@ -208,7 +229,11 @@ export default function App() {
   const [encoderInfo, setEncoderInfo] = useState(null);
   const [loopPreview, setLoopPreview] = useState(false);
   const loopPreviewRef = useRef(false);
-  const [safeZoneMode, setSafeZoneMode] = useState(null); // null | 'tiktok' | 'shorts'
+  const [safeZoneMode, setSafeZoneMode] = useState(null); // null | 'tiktok' | 'shorts' | 'thumb'
+  const [thumbnailMode, setThumbnailMode] = useState(false);
+  const thumbnailModeRef = useRef(false);
+  const [thumbSampling, setThumbSampling] = useState(false);
+  const [thumbStickerSizes, setThumbStickerSizes] = useState({});
   const [canvasEditMode, setCanvasEditMode] = useState(true);
   const [canvasDisplaySize, setCanvasDisplaySize] = useState({ w: 0, h: 0 });
   const hookVoiceRef = useRef(null);       // HTMLAudioElement for ElevenLabs hook audio
@@ -246,6 +271,8 @@ export default function App() {
   const ttsExportElRef = useRef(null);
   const brollMediaRef = useRef({});   // { [insertId]: HTMLImageElement | HTMLVideoElement }
   const brollUrlsRef = useRef({});    // { [insertId]: blobUrl }
+  const thumbStickerMediaRef = useRef({}); // { [stickerId]: HTMLImageElement }
+  const thumbStickerUrlsRef = useRef({});  // { [stickerId]: blobUrl }
   const isExportingRef = useRef(false);
   const configRef = useRef(config);
   const beatStateRef = useRef({ history: new Float32Array(60), idx: 0, lastBeat: 0 });
@@ -472,6 +499,8 @@ export default function App() {
       [audioUrlRef, coverUrlRef, bgUrlRef, gameplayUrlRef, watermarkUrlRef, gameImgUrlRef].forEach(ref => {
         if (ref.current) { URL.revokeObjectURL(ref.current); ref.current = null; }
       });
+      Object.values(thumbStickerUrlsRef.current).forEach(u => { try { URL.revokeObjectURL(u); } catch (_) {} });
+      thumbStickerUrlsRef.current = {};
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -537,6 +566,155 @@ export default function App() {
   useEffect(() => {
     rendererRef.current?.setPlaying(isPlaying);
   }, [isPlaying]);
+
+  // ── Sync thumbnail preview mode ──
+  useEffect(() => {
+    thumbnailModeRef.current = thumbnailMode;
+    rendererRef.current?.setThumbnailMode?.(thumbnailMode);
+  }, [thumbnailMode]);
+
+  // ══════════════════════════════════════════
+  // THUMBNAIL STUDIO: STICKERS & AUDIO TIMESTAMP SAMPLING
+  // ══════════════════════════════════════════
+  const clearThumbStickers = useCallback(() => {
+    Object.values(thumbStickerUrlsRef.current).forEach(u => { try { URL.revokeObjectURL(u); } catch (_) {} });
+    thumbStickerUrlsRef.current = {};
+    thumbStickerMediaRef.current = {};
+    setThumbStickerSizes({});
+    rendererRef.current?.setThumbnailStickers?.({});
+  }, []);
+
+  const mountThumbSticker = useCallback((id, file) => new Promise((resolve) => {
+    if (thumbStickerUrlsRef.current[id]) {
+      URL.revokeObjectURL(thumbStickerUrlsRef.current[id]);
+    }
+    const url = URL.createObjectURL(file);
+    thumbStickerUrlsRef.current[id] = url;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      thumbStickerMediaRef.current = { ...thumbStickerMediaRef.current, [id]: img };
+      setThumbStickerSizes(prev => ({ ...prev, [id]: { w: img.naturalWidth, h: img.naturalHeight } }));
+      rendererRef.current?.setThumbnailStickers?.(thumbStickerMediaRef.current);
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  }), []);
+
+  const handleAddThumbSticker = useCallback(async (file, opts = {}) => {
+    if (!file) return;
+    const curThumb = mergeThumbnailConfig(configRef.current.thumbnail);
+    if (!opts.mediaOnly && curThumb.stickers.length >= 2) {
+      addToast('Maximum 2 stickers par miniature.', 'info');
+      return;
+    }
+    const idx = opts.mediaOnly ? (opts._idx ?? 0) : curThumb.stickers.length;
+    const sticker = createDefaultSticker({
+      ...opts,
+      name: opts.name || file.name || `Sticker ${idx + 1}`,
+      filePath: opts.filePath || file.path || null,
+    }, idx);
+
+    await mountThumbSticker(sticker.id, file);
+
+    if (!opts.mediaOnly) {
+      setConfig(prev => {
+        const t = mergeThumbnailConfig(prev.thumbnail);
+        if (t.stickers.length >= 2) return prev;
+        return { ...prev, thumbnail: { ...t, stickers: [...t.stickers, sticker] } };
+      });
+      addToast(`Sticker « ${sticker.name} » ajouté à la miniature`, 'success');
+    }
+  }, [mountThumbSticker, addToast]);
+
+  const handleUpdateThumbSticker = useCallback((id, patch) => {
+    setConfig(prev => {
+      const t = mergeThumbnailConfig(prev.thumbnail);
+      return {
+        ...prev,
+        thumbnail: {
+          ...t,
+          stickers: t.stickers.map(s => s.id === id ? { ...s, ...patch } : s),
+        },
+      };
+    });
+  }, []);
+
+  const handleRemoveThumbSticker = useCallback((id) => {
+    if (thumbStickerUrlsRef.current[id]) {
+      URL.revokeObjectURL(thumbStickerUrlsRef.current[id]);
+      delete thumbStickerUrlsRef.current[id];
+    }
+    const nextMedia = { ...thumbStickerMediaRef.current };
+    delete nextMedia[id];
+    thumbStickerMediaRef.current = nextMedia;
+    setThumbStickerSizes(prev => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    rendererRef.current?.setThumbnailStickers?.(nextMedia);
+    setConfig(prev => {
+      const t = mergeThumbnailConfig(prev.thumbnail);
+      return { ...prev, thumbnail: { ...t, stickers: t.stickers.filter(s => s.id !== id) } };
+    });
+  }, []);
+
+  const sampleThumbnailAtTimestamp = useCallback(async (timeSec, cfgOverride = null) => {
+    const cfg = cfgOverride || configRef.current;
+    const targetSec = Math.max(0, Number(timeSec) || 0);
+    if (!window.electronAPI?.offlineExportDecodeAudio || !audioPathRef.current) {
+      rendererRef.current?.setThumbnailAudioSnapshot?.(null);
+      return null;
+    }
+
+    setThumbSampling(true);
+    try {
+      const sliceStart = Math.max(0, targetSec - 0.35);
+      const pcmRes = await window.electronAPI.offlineExportDecodeAudio({
+        audioPath: audioPathRef.current,
+        startTime: sliceStart,
+        duration: 0.55,
+      });
+      if (!pcmRes?.success) return null;
+
+      const fft = createOfflineAudioFFT({
+        sampleRate: pcmRes.sampleRate,
+        pcmInt16: pcmRes.pcmInt16,
+      });
+      const relT = Math.max(0.06, targetSec - sliceStart);
+      const gain = cfg.normalizeAudio ? (normGainRef.current || 1) : 1;
+      // 3 micro-steps so the FFT smoothing envelope settles faithfully at targetSec
+      fft.sampleAt(Math.max(0.02, relT - 0.04), gain);
+      fft.sampleAt(Math.max(0.04, relT - 0.02), gain);
+      const sample = fft.sampleAt(relT, gain);
+      const snapshot = buildSnapshotFromFftSample(sample, cfg.eqPunch ?? 1.0);
+      rendererRef.current?.setThumbnailAudioSnapshot?.(snapshot);
+      return snapshot;
+    } catch (e) {
+      console.warn('[Thumbnail] Timestamp FFT sampling failed:', e);
+      return null;
+    } finally {
+      setThumbSampling(false);
+    }
+  }, []);
+
+  // Auto-sample real audio EQ when freezeMode === 'timestamp' and timestamp changes
+  const thumbFreezeMode = config.thumbnail?.freezeMode || 'simulated';
+  const thumbTimestamp = config.thumbnail?.timestamp;
+  useEffect(() => {
+    if (thumbFreezeMode !== 'timestamp') {
+      rendererRef.current?.setThumbnailAudioSnapshot?.(null);
+      return;
+    }
+    if (!thumbnailMode || !audioPathRef.current) return;
+    const tSec = typeof thumbTimestamp === 'number' ? thumbTimestamp : (configRef.current.exportStart || 0);
+    const id = setTimeout(() => {
+      sampleThumbnailAtTimestamp(tSec);
+    }, 140);
+    return () => clearTimeout(id);
+  }, [thumbnailMode, thumbFreezeMode, thumbTimestamp, config.eqPunch, audioName, sampleThumbnailAtTimestamp]);
 
   // ══════════════════════════════════════════
   // AUDIO
@@ -1194,6 +1372,48 @@ export default function App() {
     }
   }, [waveformData, audioDuration, config.exportStart, config.exportEnd, addToast]);
 
+  // ── Clean synchronous thumbnail render & encode (never leaks guides/overlays) ──
+  const renderAndEncodeThumbnail = useCallback(async (cfgOverride = null, formatOverride = null) => {
+    const renderer = rendererRef.current;
+    const canvas = canvasRef.current;
+    if (!renderer || !canvas) return null;
+
+    const cfg = cfgOverride || configRef.current;
+    const thumb = mergeThumbnailConfig(cfg.thumbnail);
+    const fmt = formatOverride || thumb.exportFormat || 'jpg';
+
+    if (thumb.freezeMode === 'timestamp' && audioPathRef.current) {
+      const tSec = typeof thumb.timestamp === 'number' ? thumb.timestamp : (cfg.exportStart || 0);
+      await sampleThumbnailAtTimestamp(tSec, cfg);
+    }
+
+    renderer.renderThumbnailFrame(cfg);
+    const encoded = await encodeThumbnailCanvas(canvas, fmt);
+
+    // Restore video frame immediately if we aren't in thumbnail preview mode
+    if (!thumbnailModeRef.current) {
+      renderer.drawFrame();
+    }
+    return encoded;
+  }, [sampleThumbnailAtTimestamp]);
+
+  const saveCompanionThumbnail = useCallback(async (videoPath, cfg) => {
+    if (!videoPath || !window.electronAPI?.writeBlob) return null;
+    try {
+      const encoded = await renderAndEncodeThumbnail(cfg, 'jpg');
+      if (!encoded) return null;
+      const thumbPath = videoPath.replace(/\.[^.\\/]+$/, '') + '_minia.jpg';
+      const res = await window.electronAPI.writeBlob(thumbPath, encoded.arrayBuffer);
+      if (res?.success) {
+        console.log(`Companion thumbnail saved (${formatBytesCompact(encoded.bytes)}):`, thumbPath);
+        return { path: thumbPath, bytes: encoded.bytes };
+      }
+    } catch (e) {
+      console.warn('[Thumbnail] Auto companion export failed:', e);
+    }
+    return null;
+  }, [renderAndEncodeThumbnail]);
+
   // opts: { outputPath, silent, skipWarnings, configOverride, onDone }
   const handleExport = useCallback(async (opts = {}) => {
     const renderer = rendererRef.current;
@@ -1275,7 +1495,7 @@ export default function App() {
         onProgress: (p) => setExportProgress(p),
         onPhase: (phase) => setExportPhase(phase),
         onStats: (stats) => setExportStats(stats),
-        onComplete: (result) => {
+        onComplete: async (result) => {
           isExportingRef.current = false;
           setIsExporting(false);
           setExportPhase('');
@@ -1283,8 +1503,15 @@ export default function App() {
           setExportStats(null);
           if (result.success) {
             console.log(`Offline export complete (${result.encoderUsed}):`, result.path);
+            let thumbInfo = null;
+            if (cfg.thumbnail?.autoExportWithVideo && result.path) {
+              thumbInfo = await saveCompanionThumbnail(result.path, cfg);
+            }
             if (!opts.silent) {
-              addToast('Vidéo exportée avec succès !', 'success', {
+              const msg = thumbInfo
+                ? `Vidéo + miniature JPG (${formatBytesCompact(thumbInfo.bytes)}) exportées !`
+                : 'Vidéo exportée avec succès !';
+              addToast(msg, 'success', {
                 actionLabel: '📂 Ouvrir',
                 onAction: () => window.electronAPI?.showInFolder?.(result.path),
               });
@@ -1356,10 +1583,11 @@ export default function App() {
       quality: cfg.exportQuality || 'high',
       encoder: cfg.exportEncoder || 'auto',
       outputPath: opts.outputPath || null,
+      baseName: buildProjectBaseName(cfg),
     }, {
       onProgress: (p) => setExportProgress(p),
       onPhase: (phase) => setExportPhase(phase),
-      onComplete: (result) => {
+      onComplete: async (result) => {
         if (fadeOutTimerRef.current) { clearTimeout(fadeOutTimerRef.current); fadeOutTimerRef.current = null; }
         isExportingRef.current = false;
         setIsExporting(false);
@@ -1374,8 +1602,15 @@ export default function App() {
         setIsPlaying(false);
         if (result.success) {
           console.log('Export complete:', result.path);
+          let thumbInfo = null;
+          if (cfg.thumbnail?.autoExportWithVideo && result.path) {
+            thumbInfo = await saveCompanionThumbnail(result.path, cfg);
+          }
           if (!opts.silent) {
-            addToast('Vidéo exportée avec succès !', 'success', {
+            const msg = thumbInfo
+              ? `Vidéo + miniature JPG (${formatBytesCompact(thumbInfo.bytes)}) exportées !`
+              : 'Vidéo exportée avec succès !';
+            addToast(msg, 'success', {
               actionLabel: '📂 Ouvrir',
               onAction: () => window.electronAPI?.showInFolder?.(result.path),
             });
@@ -1394,7 +1629,7 @@ export default function App() {
         renderer.startFadeOut(fadeOutDur);
       }, Math.max(0, (duration - fadeOutDur) * 1000));
     }
-  }, [coverName, audioDuration, generateElevenLabsVoice, addToast]);
+  }, [coverName, audioDuration, generateElevenLabsVoice, saveCompanionThumbnail, addToast]);
 
   // ══════════════════════════════════════════
   // BATCH EXPORT QUEUE
@@ -1481,18 +1716,35 @@ export default function App() {
         }
 
         // Merge item config while keeping live API credentials intact
-        const mergedCfg = { ...configRef.current, ...stripCredentials(item.config) };
+        const mergedCfg = mergeLoadedProjectConfig(configRef.current, item.config);
         configRef.current = mergedCfg;
         rendererRef.current?.setConfig(mergedCfg);
         setConfig(mergedCfg);
 
+        // Reload item thumbnail stickers if auto-thumbnail export is enabled
+        if (mergedCfg.thumbnail?.autoExportWithVideo) {
+          clearThumbStickers();
+          const itemStickers = mergedCfg.thumbnail?.stickers || [];
+          for (let si = 0; si < itemStickers.length; si++) {
+            const st = itemStickers[si];
+            if (!st?.filePath) continue;
+            const stRes = await window.electronAPI.readFile(st.filePath);
+            if (stRes.success) {
+              await handleAddThumbSticker(
+                new File([stRes.data], stRes.name || st.name || 'sticker.png', { type: guessMimeFromName(stRes.name || st.name) }),
+                { ...st, _idx: si, mediaOnly: true }
+              );
+            }
+          }
+        }
+
         // Give Web Audio / canvas one beat to settle before recording
         await new Promise(r => setTimeout(r, 250));
 
-        const baseName = item.trackTitle.replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'vgm';
+        const baseName = buildProjectBaseName(mergedCfg);
         const count = (usedNames.get(baseName) || 0) + 1;
         usedNames.set(baseName, count);
-        const uniqueName = count === 1 ? baseName : `${baseName}-${count}`;
+        const uniqueName = count === 1 ? baseName : `${baseName}_${count}`;
         const ext = mergedCfg.exportFormat === 'webm' ? 'webm' : 'mp4';
         const outputPath = `${folder}\\${uniqueName}.${ext}`;
 
@@ -1507,49 +1759,76 @@ export default function App() {
     setQueueRunning(false);
     setQueueProgress(null);
     setExportQueue([]);
-  }, [exportQueue, queueRunning, handleLoadAudio, handleLoadCover, handleExport]);
+  }, [exportQueue, queueRunning, handleLoadAudio, handleLoadCover, handleExport, clearThumbStickers, handleAddThumbSticker]);
 
   // ══════════════════════════════════════════
-  // THUMBNAIL EXPORT
+  // THUMBNAIL EXPORT (1080×1920, JPG < 2 MB / PNG)
   // ══════════════════════════════════════════
-  const handleExportThumbnail = useCallback(async (atHighlight = false) => {
+  const handleExportThumbnail = useCallback(async (arg = {}) => {
+    const renderer = rendererRef.current;
     const canvas = canvasRef.current;
-    const audio = audioRef.current;
-    if (!canvas) return;
+    if (!renderer || !canvas) return;
 
-    // Seek to the highlight instant first, so the captured frame matches
-    // the punchiest moment instead of wherever playback happens to be.
-    let resumeAfter = false;
-    if (atHighlight && audio && waveformData && audioDuration) {
+    const opts = typeof arg === 'boolean' ? { atHighlight: arg } : (arg || {});
+    const cfg = configRef.current;
+    const thumb = mergeThumbnailConfig(cfg.thumbnail);
+    const fmt = opts.format || thumb.exportFormat || 'jpg';
+
+    let cfgForRender = cfg;
+    if (opts.atHighlight && waveformData && audioDuration) {
       const highlight = findBestHighlight(waveformData, audioDuration, 4);
       if (highlight) {
-        resumeAfter = !audio.paused;
-        audio.pause();
-        setIsPlaying(false);
-        audio.currentTime = (highlight.start + highlight.end) / 2;
-        // Give the render loop a couple of frames to pick up the new
-        // position (renderer.setAudioTime is fed from a running rAF loop,
-        // not synchronous with the seek) before we capture the canvas.
-        await new Promise(resolve => setTimeout(resolve, 120));
+        const hlSec = (highlight.start + highlight.end) / 2;
+        cfgForRender = {
+          ...cfg,
+          thumbnail: { ...thumb, freezeMode: 'timestamp', timestamp: hlSec },
+        };
       }
     }
 
-    const dataUrl = canvas.toDataURL('image/png');
-    const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-    const buffer = Uint8Array.from(atob(base64), c => c.charCodeAt(0)).buffer;
-    const saveResult = await window.electronAPI.saveThumbnail(buffer);
-    if (saveResult?.success) {
-      console.log('Thumbnail saved:', saveResult.path);
-      addToast('Miniature PNG enregistrée !', 'success', {
-        actionLabel: '📂 Ouvrir',
-        onAction: () => window.electronAPI?.showInFolder?.(saveResult.path),
-      });
-    }
+    try {
+      const encoded = await renderAndEncodeThumbnail(cfgForRender, fmt);
+      if (!encoded) return;
 
-    if (resumeAfter) {
-      audio.play().then(() => setIsPlaying(true)).catch(() => {});
+      const defaultName = `${buildProjectBaseName(cfg)}_minia.${encoded.format}`;
+
+      if (window.electronAPI?.saveThumbnail) {
+        const saveResult = await window.electronAPI.saveThumbnail({
+          arrayBuffer: encoded.arrayBuffer,
+          defaultName,
+          format: encoded.format,
+        });
+        if (saveResult?.success) {
+          const sizeLabel = formatBytesCompact(encoded.bytes);
+          const warnBigPng = encoded.format === 'png' && !encoded.underLimit
+            ? ' (> 2 Mo — préfère JPG pour YouTube)'
+            : '';
+          addToast(
+            `Miniature ${encoded.format.toUpperCase()} enregistrée (${sizeLabel})${warnBigPng}`,
+            encoded.underLimit ? 'success' : 'info',
+            {
+              actionLabel: '📂 Ouvrir',
+              onAction: () => window.electronAPI?.showInFolder?.(saveResult.path),
+            }
+          );
+        }
+      } else {
+        // Browser fallback download
+        const mime = encoded.format === 'png' ? 'image/png' : 'image/jpeg';
+        const blob = new Blob([encoded.arrayBuffer], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = defaultName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        addToast(`Miniature ${encoded.format.toUpperCase()} téléchargée (${formatBytesCompact(encoded.bytes)})`, 'success');
+      }
+    } catch (e) {
+      console.error('[Thumbnail] Export failed:', e);
+      addToast('Erreur export miniature : ' + (e.message || e), 'error');
     }
-  }, [waveformData, audioDuration]);
+  }, [waveformData, audioDuration, renderAndEncodeThumbnail, addToast]);
 
   // ══════════════════════════════════════════
   // SAVE / LOAD PROJECT (credentials stripped, media paths saved for 1-click reload)
@@ -1640,12 +1919,27 @@ export default function App() {
         }
       }
     }
-  }, [handleLoadAudio, handleLoadCover, handleLoadBackground, handleLoadGameplay, handleLoadWatermark, handleAddBroll]);
+    clearThumbStickers();
+    const savedStickers = proj?.config?.thumbnail?.stickers;
+    if (Array.isArray(savedStickers) && savedStickers.length > 0) {
+      for (let si = 0; si < savedStickers.length; si++) {
+        const st = savedStickers[si];
+        if (!st?.filePath) continue;
+        const res = await window.electronAPI.readFile(st.filePath);
+        if (res.success) {
+          await handleAddThumbSticker(
+            new File([res.data], res.name || st.name || 'sticker.png', { type: guessMimeFromName(res.name || st.name) }),
+            { ...st, _idx: si, mediaOnly: true }
+          );
+        }
+      }
+    }
+  }, [handleLoadAudio, handleLoadCover, handleLoadBackground, handleLoadGameplay, handleLoadWatermark, handleAddBroll, clearThumbStickers, handleAddThumbSticker]);
 
   const handleSaveProject = useCallback(async () => {
     if (!window.electronAPI?.isElectron) return;
     const projectData = {
-      version: 6,
+      version: 7,
       config: stripCredentials(config),
       audioName,
       coverName,
@@ -1661,7 +1955,7 @@ export default function App() {
         watermarkPath: watermarkPathRef.current,
       },
     };
-    const result = await window.electronAPI.saveProject(projectData);
+    const result = await window.electronAPI.saveProject(projectData, `${buildProjectBaseName(config)}.json`);
     if (result.success) {
       console.log('Project saved:', result.path);
       refreshRecentProjects();
@@ -1674,7 +1968,7 @@ export default function App() {
     const result = await window.electronAPI.loadProject();
     if (result.success && result.data) {
       const proj = result.data;
-      if (proj.config) setConfig(prev => ({ ...prev, ...stripCredentials(proj.config) }));
+      if (proj.config) setConfig(prev => mergeLoadedProjectConfig(prev, proj.config));
       await restoreProjectMedia(proj);
       refreshRecentProjects();
     }
@@ -1684,7 +1978,7 @@ export default function App() {
     if (!window.electronAPI?.isElectron) return;
     const result = await window.electronAPI.loadProjectFromPath(path);
     if (result.success && result.data?.config) {
-      setConfig(prev => ({ ...prev, ...stripCredentials(result.data.config) }));
+      setConfig(prev => mergeLoadedProjectConfig(prev, result.data.config));
       await restoreProjectMedia(result.data);
     }
   }, [restoreProjectMedia]);
@@ -1704,7 +1998,7 @@ export default function App() {
   }, []);
 
   const handleRestoreRecovery = useCallback(async () => {
-    if (recoveryData?.config) setConfig(prev => ({ ...prev, ...stripCredentials(recoveryData.config) }));
+    if (recoveryData?.config) setConfig(prev => mergeLoadedProjectConfig(prev, recoveryData.config));
     if (recoveryData) await restoreProjectMedia(recoveryData);
     setRecoveryData(null);
   }, [recoveryData, restoreProjectMedia]);
@@ -1722,7 +2016,7 @@ export default function App() {
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
     autosaveTimerRef.current = setTimeout(() => {
       window.electronAPI.autosaveProject({
-        version: 6,
+        version: 7,
         config: stripCredentials(config),
         audioName, coverName, bgName, gameImageName, gameplayName,
         mediaPaths: {
@@ -1806,10 +2100,9 @@ export default function App() {
 
   const handleSaveMetadata = useCallback(async () => {
     if (!metadataResult || !window.electronAPI?.isElectron) return;
-    const safeName = (config.trackTitle || 'vgm').replace(/[^a-z0-9]+/gi, '-').toLowerCase();
     const result = await window.electronAPI.saveMetadataText(
       formatMetadataText(metadataResult),
-      `${safeName}-metadata.txt`
+      `${buildProjectBaseName(config)}_metadata.txt`
     );
     if (result?.success) {
       console.log('Metadata saved:', result.path);
@@ -1818,7 +2111,7 @@ export default function App() {
         onAction: () => window.electronAPI?.showInFolder?.(result.path),
       });
     }
-  }, [metadataResult, config.trackTitle, addToast]);
+  }, [metadataResult, config, addToast]);
 
   const handleCopyMetadata = useCallback(() => {
     if (!metadataResult) return;
@@ -2143,6 +2436,19 @@ export default function App() {
           >↪</button>
           <div style={{ width: 1, height: 16, background: 'rgba(255,255,255,0.1)', margin: '0 2px' }} />
           <button
+            onClick={() => setThumbnailMode(v => !v)}
+            title="Basculer l’aperçu en mode Miniature 9:16 (non destructif)"
+            style={{
+              padding: '4px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
+              fontFamily: "'Space Mono', monospace", fontWeight: thumbnailMode ? 700 : 400,
+              background: thumbnailMode ? `${config.accentColor || '#a78bfa'}38` : 'rgba(255,255,255,0.05)',
+              border: `1px solid ${thumbnailMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.12)'}`,
+              color: thumbnailMode ? '#ffffff' : 'rgba(255,255,255,0.55)',
+              boxShadow: thumbnailMode ? `0 0 12px ${config.accentColor || '#a78bfa'}45` : 'none',
+            }}
+          >🖼 Miniature</button>
+          <div style={{ width: 1, height: 16, background: 'rgba(255,255,255,0.1)', margin: '0 2px' }} />
+          <button
             onClick={() => setCanvasEditMode(v => !v)}
             title="Activer/verrouiller le glisser-déposer direct sur l’aperçu (touche E)"
             style={{
@@ -2153,10 +2459,14 @@ export default function App() {
               color: canvasEditMode ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.45)',
             }}
           >✋ Éditer</button>
-          {[{ id: 'tiktok', label: '🎵 TikTok' }, { id: 'shorts', label: '▶ Shorts' }].map(({ id, label }) => {
+          {[
+            { id: 'tiktok', label: '🎵 TikTok' },
+            { id: 'shorts', label: '▶ Shorts' },
+            { id: 'thumb',  label: '📐 2:3' },
+          ].map(({ id, label }) => {
             const active = safeZoneMode === id;
             return (
-              <button key={id} onClick={() => setSafeZoneMode(active ? null : id)} style={{
+              <button key={id} onClick={() => setSafeZoneMode(active ? null : id)} title={id === 'thumb' ? 'Guide Safe Zone Miniature 2:3 (grille YouTube Shorts / recherche)' : undefined} style={{
                 padding: '4px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 6,
                 fontFamily: "'Space Mono', monospace",
                 background: active ? `${config.accentColor || '#a78bfa'}30` : 'rgba(255,255,255,0.05)',
@@ -2175,6 +2485,8 @@ export default function App() {
           hasGameplay={Boolean(gameplayName)}
           enabled={canvasEditMode}
           isExporting={isExporting}
+          thumbnailMode={thumbnailMode}
+          thumbStickerSizes={thumbStickerSizes}
         />
 
         {/* ── Safe Zone overlay (preview only, never exported) ── */}
@@ -2355,6 +2667,82 @@ export default function App() {
               </div>
             );
           }
+
+          if (safeZoneMode === 'thumb') {
+            // Central 2:3 crop on 1080×1920 => 1080×1620 (top/bottom crop = 150px each)
+            const cropBandH = px(150);
+            const hatch = 'repeating-linear-gradient(-45deg, rgba(0,0,0,0.56), rgba(0,0,0,0.56) 6px, rgba(255,255,255,0.06) 6px, rgba(255,255,255,0.06) 12px)';
+            const accentCol = config.accentColor || '#a78bfa';
+            return (
+              <div style={{
+                position: 'absolute', width: w, height: h, pointerEvents: 'none', zIndex: 55,
+                overflow: 'hidden', borderRadius: 6,
+                boxShadow: 'inset 0 0 0 2px rgba(255,255,255,0.32)',
+              }}>
+                {/* Outer 9:16 label */}
+                <div style={{
+                  position: 'absolute', top: 6, right: 8, padding: '2px 6px', borderRadius: 4,
+                  background: 'rgba(6,6,12,0.82)', border: '1px solid rgba(255,255,255,0.22)',
+                  color: 'rgba(255,255,255,0.75)', fontSize: 9, ...mono,
+                }}>9:16 (1080×1920)</div>
+
+                {/* Top cropped band outside 2:3 */}
+                <div style={{
+                  position: 'absolute', top: 0, left: 0, width: '100%', height: cropBandH,
+                  background: hatch, borderBottom: `2px dashed ${accentCol}`,
+                  display: 'flex', alignItems: 'flex-end', justifyContent: 'center', paddingBottom: 4,
+                  boxSizing: 'border-box',
+                }}>
+                  <span style={{
+                    fontSize: 8.5, ...mono, color: '#fff',
+                    background: 'rgba(6,6,12,0.85)', padding: '1px 6px', borderRadius: 4,
+                  }}>▲ Recadré hors grille 2:3</span>
+                </div>
+
+                {/* Bottom cropped band outside 2:3 */}
+                <div style={{
+                  position: 'absolute', bottom: 0, left: 0, width: '100%', height: cropBandH,
+                  background: hatch, borderTop: `2px dashed ${accentCol}`,
+                  display: 'flex', alignItems: 'flex-start', justifyContent: 'center', paddingTop: 4,
+                  boxSizing: 'border-box',
+                }}>
+                  <span style={{
+                    fontSize: 8.5, ...mono, color: '#fff',
+                    background: 'rgba(6,6,12,0.85)', padding: '1px 6px', borderRadius: 4,
+                  }}>▼ Recadré hors grille 2:3</span>
+                </div>
+
+                {/* Central 2:3 Safe Zone frame */}
+                <div style={{
+                  position: 'absolute', top: cropBandH, left: 0, right: 0, bottom: cropBandH,
+                  borderLeft: `2px dashed ${accentCol}aa`,
+                  borderRight: `2px dashed ${accentCol}aa`,
+                  boxSizing: 'border-box',
+                }}>
+                  {/* Badge label */}
+                  <div style={{
+                    position: 'absolute', top: 6, left: 8, padding: '2px 7px', borderRadius: 4,
+                    background: 'rgba(6,6,12,0.86)', border: `1px solid ${accentCol}`,
+                    color: '#fff', fontSize: 9, fontWeight: 700, ...mono,
+                  }}>SAFE ZONE 2:3 (Grille Shorts / Recherche)</div>
+
+                  {/* Subtle upper-third headline guide */}
+                  <div style={{
+                    position: 'absolute', top: px(360), left: 0, right: 0,
+                    borderTop: '1px dotted rgba(255,255,255,0.22)',
+                  }} />
+
+                  {/* Subtle YouTube Shorts grid bottom views badge area hint */}
+                  <div style={{
+                    position: 'absolute', bottom: px(16), left: px(20),
+                    padding: `${px(10)}px ${px(18)}px`, borderRadius: px(10),
+                    background: 'rgba(0,0,0,0.45)', border: '1px dashed rgba(255,255,255,0.3)',
+                    color: 'rgba(255,255,255,0.65)', ...sp(20, 600),
+                  }}>▶ 42K vues</div>
+                </div>
+              </div>
+            );
+          }
         })()}
 
         {/* Guided onboarding prompt when no audio is loaded yet */}
@@ -2442,23 +2830,23 @@ export default function App() {
                   border: `1px solid ${loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.14)'}`,
                   color: loopPreview ? config.accentColor || '#a78bfa' : 'rgba(255,255,255,0.5)',
                 }}>⟳ Boucle</button>
-                {/* Thumbnail */}
-                <button onClick={() => handleExportThumbnail(false)} title="Enregistrer l’image actuelle en PNG" style={{
+                {/* Quick Thumbnail Export */}
+                <button onClick={() => handleExportThumbnail({ atHighlight: false })} title="Exporter la miniature 1080×1920" style={{
                   padding: '3px 7px', fontSize: 10, cursor: 'pointer', borderRadius: 5,
                   fontFamily: "'Space Mono', monospace",
                   background: 'rgba(255,255,255,0.06)',
                   border: '1px solid rgba(255,255,255,0.14)',
                   color: 'rgba(255,255,255,0.55)',
-                }}>🖼 PNG</button>
-                <button onClick={() => handleExportThumbnail(true)} disabled={!waveformData}
-                  title="Miniature PNG sur le meilleur passage détecté" style={{
+                }}>🖼 {(config.thumbnail?.exportFormat || 'jpg').toUpperCase()}</button>
+                <button onClick={() => handleExportThumbnail({ atHighlight: true })} disabled={!waveformData}
+                  title="Exporter la miniature sur le meilleur passage audio détecté" style={{
                   padding: '3px 7px', fontSize: 10, cursor: waveformData ? 'pointer' : 'not-allowed',
                   opacity: waveformData ? 1 : 0.4, borderRadius: 5,
                   fontFamily: "'Space Mono', monospace",
                   background: 'rgba(255,255,255,0.06)',
                   border: '1px solid rgba(255,255,255,0.14)',
                   color: 'rgba(255,255,255,0.55)',
-                }}>🎯 PNG</button>
+                }}>🎯 {(config.thumbnail?.exportFormat || 'jpg').toUpperCase()}</button>
               </div>
             </div>
 
@@ -2549,23 +2937,46 @@ export default function App() {
           </div>
         )}
 
-        {/* Resolution badge */}
+        {/* Resolution / Mode badge */}
         <div style={{
           position: 'absolute', top: 14, left: 14,
-          background: 'rgba(0,0,0,0.5)', borderRadius: 6,
+          background: thumbnailMode ? `${config.accentColor || '#a78bfa'}28` : 'rgba(0,0,0,0.5)',
+          border: thumbnailMode ? `1px solid ${config.accentColor || '#a78bfa'}80` : '1px solid transparent',
+          borderRadius: 6,
           padding: '4px 10px', fontSize: 10,
-          color: 'rgba(255,255,255,0.38)',
+          color: thumbnailMode ? '#ffffff' : 'rgba(255,255,255,0.38)',
           fontFamily: "'Space Mono', monospace",
           backdropFilter: 'blur(6px)', zIndex: 50,
         }}>
-          Aperçu 1080×1920
+          {thumbnailMode ? '🖼 Miniature 1080×1920' : 'Aperçu 1080×1920'}
         </div>
       </div>
 
-      {/* ── Control Panel (5-tab Studio) ── */}
+      {/* ── Control Panel (6-tab Studio) ── */}
       <ControlPanel
         config={config}
         onConfigChange={setConfig}
+        thumbnailMode={thumbnailMode}
+        onSetThumbnailMode={setThumbnailMode}
+        safeZoneMode={safeZoneMode}
+        onSetSafeZoneMode={setSafeZoneMode}
+        thumbSampling={thumbSampling}
+        onSampleThumbTimestamp={sampleThumbnailAtTimestamp}
+        onPickThumbHighlight={() => {
+          if (!waveformData || !audioDuration) return;
+          const hl = findBestHighlight(waveformData, audioDuration, 4);
+          if (!hl) return;
+          const tSec = Math.round(((hl.start + hl.end) / 2) * 10) / 10;
+          setConfig(prev => ({
+            ...prev,
+            thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), freezeMode: 'timestamp', timestamp: tSec },
+          }));
+          addToast(`Pic audio capturé à ${tSec}s`, 'info');
+        }}
+        onAddThumbSticker={handleAddThumbSticker}
+        onUpdateThumbSticker={handleUpdateThumbSticker}
+        onRemoveThumbSticker={handleRemoveThumbSticker}
+        onExportThumbnail={handleExportThumbnail}
         onLoadAudio={handleLoadAudio}
         onLoadCover={handleLoadCover}
         onLoadBackground={handleLoadBackground}

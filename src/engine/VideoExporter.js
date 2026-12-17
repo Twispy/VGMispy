@@ -28,6 +28,7 @@ export function createExporter() {
   let onStopCleanup = null;
   let cancelled = false;
   let pendingOutputPath = null; // set when the caller already knows the destination (batch export) — skips the save dialog
+  let defaultBaseName = 'vgm_vinyl';
 
   function runCleanupOnce() {
     if (onStopCleanup) {
@@ -54,9 +55,11 @@ export function createExporter() {
       quality = 'high',
       encoder = 'auto',
       outputPath = null,
+      baseName = 'vgm_vinyl',
     } = options;
 
     pendingOutputPath = outputPath;
+    defaultBaseName = baseName || 'vgm_vinyl';
     progressCallback = callbacks.onProgress || (() => {});
     phaseCallback = callbacks.onPhase || (() => {});
     completeCallback = callbacks.onComplete || (() => {});
@@ -110,7 +113,7 @@ export function createExporter() {
         await saveAsWebm(blob);
       } else {
         // Browser fallback
-        downloadBlob(blob, 'vgm-vinyl-export.webm');
+        downloadBlob(blob, `${defaultBaseName}.webm`);
       }
     };
 
@@ -129,7 +132,7 @@ export function createExporter() {
   // ── Save as WebM (Electron) ──
   async function saveAsWebm(blob) {
     phaseCallback('saving');
-    const filePath = pendingOutputPath || await window.electronAPI.saveExportDialog('vgm-vinyl-export.webm', 'webm');
+    const filePath = pendingOutputPath || await window.electronAPI.saveExportDialog(`${defaultBaseName}.webm`, 'webm');
     if (!filePath) {
       completeCallback({ success: false, error: 'Cancelled' });
       return;
@@ -147,7 +150,7 @@ export function createExporter() {
     phaseCallback('converting');
 
     // 1. Ask user where to save the MP4 (unless a batch run already knows the path)
-    const mp4Path = pendingOutputPath || await window.electronAPI.saveExportDialog('vgm-vinyl-export.mp4', 'mp4');
+    const mp4Path = pendingOutputPath || await window.electronAPI.saveExportDialog(`${defaultBaseName}.mp4`, 'mp4');
     if (!mp4Path) {
       completeCallback({ success: false, error: 'Cancelled' });
       return;

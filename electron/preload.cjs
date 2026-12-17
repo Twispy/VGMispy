@@ -27,7 +27,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   offlineExportCancel: () => ipcRenderer.invoke('offlineExport:cancel'),
 
   // Projects
-  saveProject: (data) => ipcRenderer.invoke('project:save', data),
+  saveProject: (data, defaultName) => ipcRenderer.invoke('project:save', data, defaultName),
   loadProject: () => ipcRenderer.invoke('project:load'),
   getRecentProjects: () => ipcRenderer.invoke('project:getRecent'),
   loadProjectFromPath: (path) => ipcRenderer.invoke('project:loadFromPath', path),
@@ -36,8 +36,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   searchGame: (query, clientId, clientSecret) => ipcRenderer.invoke('api:searchGame', query, clientId, clientSecret),
   fetchImageDataUrl: (imageUrl) => ipcRenderer.invoke('api:fetchImageDataUrl', imageUrl),
 
-  // Thumbnail
-  saveThumbnail: (arrayBuffer) => ipcRenderer.invoke('thumbnail:save', arrayBuffer),
+  // Thumbnail (accepts raw ArrayBuffer or { arrayBuffer, defaultName, format })
+  saveThumbnail: (payload) => ipcRenderer.invoke('thumbnail:save', payload),
 
   // Upload metadata (.txt)
   saveMetadataText: (content, defaultName) => ipcRenderer.invoke('metadata:save', content, defaultName),

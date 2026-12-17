@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { mergeThumbnailConfig, measureThumbnailBoxes } from '../engine/thumbnailUtils';
 
 // Native canvas resolution (must match CanvasRenderer.js)
 const W = 1080;
@@ -26,44 +27,134 @@ function getCardBox(config) {
     return { x: 0, y: H - h, w: W, h, resizableHeight: true, bottomAnchored: true };
   }
   if (style === 'glass') {
-    const w = 750, h = config.cardHeight || 240;
+    const w = 860, h = config.cardHeight || 260;
     return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
   }
   if (style === 'minimal') {
-    const w = 920, h = 230;
-    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.82), w, h, resizableHeight: false, bottomAnchored: false };
+    const w = 920, h = 250;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.80), w, h, resizableHeight: false, bottomAnchored: false };
   }
   if (style === 'neon') {
-    const w = 720, h = config.cardHeight || 210;
-    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.70), w, h, resizableHeight: true, bottomAnchored: false };
+    const w = 840, h = config.cardHeight || 250;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
   }
   if (style === 'split') {
-    const w = 860, h = config.cardHeight || 230;
-    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.70), w, h, resizableHeight: true, bottomAnchored: false };
+    const w = 900, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
   }
   if (style === 'cinematic') {
-    const w = W, h = config.cardHeight || 200;
-    return { x: 0, y: H * (config.cardPositionY ?? 0.74), w, h, resizableHeight: true, bottomAnchored: false };
+    const w = W, h = config.cardHeight || 235;
+    return { x: 0, y: H * (config.cardPositionY ?? 0.73), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'player') {
+    const w = 890, h = config.cardHeight || 270;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'retro-hud') {
+    const w = 920, h = config.cardHeight || 265;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'pill') {
+    const w = 940, h = config.cardHeight || 205;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.74), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'editorial') {
+    const w = 920, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'cassette') {
+    const w = 910, h = config.cardHeight || 280;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.67), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'dialogue') {
+    const w = 940, h = config.cardHeight || 270;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'comic') {
+    const w = 910, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'vhs') {
+    const w = 920, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'vinyl-sleeve') {
+    const w = 920, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'win95') {
+    const w = 920, h = config.cardHeight || 275;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'boss-bar') {
+    const w = 940, h = config.cardHeight || 240;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.72), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'ticket') {
+    const w = 940, h = config.cardHeight || 255;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'gameboy-screen') {
+    const w = 920, h = config.cardHeight || 275;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'manga') {
+    const w = 930, h = config.cardHeight || 260;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.69), w, h, resizableHeight: true, bottomAnchored: false };
+  }
+  if (style === 'cyber-terminal') {
+    const w = 930, h = config.cardHeight || 265;
+    return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.68), w, h, resizableHeight: true, bottomAnchored: false };
   }
   // polaroid
-  const w = 480, h = 598;
-  return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.52), w, h, resizableHeight: false, bottomAnchored: false };
+  const w = 520, h = 678;
+  return { x: CX - w / 2, y: H * (config.cardPositionY ?? 0.50), w, h, resizableHeight: false, bottomAnchored: false };
 }
 
 const DEFAULT_CARD_Y = {
   glass: 0.68,
-  minimal: 0.82,
-  neon: 0.70,
-  split: 0.70,
-  cinematic: 0.74,
-  polaroid: 0.52,
+  minimal: 0.80,
+  neon: 0.69,
+  split: 0.69,
+  cinematic: 0.73,
+  polaroid: 0.50,
+  player: 0.68,
+  'retro-hud': 0.68,
+  pill: 0.74,
+  editorial: 0.69,
+  cassette: 0.67,
+  dialogue: 0.68,
+  comic: 0.69,
+  vhs: 0.69,
+  'vinyl-sleeve': 0.69,
+  win95: 0.68,
+  'boss-bar': 0.72,
+  ticket: 0.69,
+  'gameboy-screen': 0.68,
+  manga: 0.69,
+  'cyber-terminal': 0.68,
 };
 const DEFAULT_CARD_H = {
   fullwidth: 340,
-  glass: 240,
-  neon: 210,
-  split: 230,
-  cinematic: 200,
+  glass: 260,
+  neon: 250,
+  split: 255,
+  cinematic: 235,
+  player: 270,
+  'retro-hud': 265,
+  pill: 205,
+  editorial: 255,
+  cassette: 280,
+  dialogue: 270,
+  comic: 255,
+  vhs: 255,
+  'vinyl-sleeve': 255,
+  win95: 275,
+  'boss-bar': 240,
+  ticket: 255,
+  'gameboy-screen': 275,
+  manga: 260,
+  'cyber-terminal': 265,
 };
 
 /**
@@ -77,6 +168,8 @@ export default function CanvasEditorOverlay({
   hasGameplay,
   enabled,
   isExporting,
+  thumbnailMode = false,
+  thumbStickerSizes = {},
 }) {
   const [hoveredId, setHoveredId] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
@@ -85,6 +178,12 @@ export default function CanvasEditorOverlay({
 
   const configRef = useRef(config);
   configRef.current = config;
+
+  // Clear selection whenever switching between video and thumbnail mode
+  useEffect(() => {
+    setSelectedId(null);
+    setHoveredId(null);
+  }, [thumbnailMode]);
 
   // Deselect on Escape & micro-nudge selected item with Shift + Arrow keys
   useEffect(() => {
@@ -147,6 +246,46 @@ export default function CanvasEditorOverlay({
         if (selectedId === 'afterHook') {
           const curY = H * (prev.afterHookPositionY ?? 0.78);
           return { ...prev, afterHookPositionY: clamp(Math.round(((curY + dy) / H) * 1000) / 1000, 0.10, 0.95) };
+        }
+        if (selectedId === 'thumbVinyl') {
+          const t = mergeThumbnailConfig(prev.thumbnail);
+          return { ...prev, thumbnail: { ...t, vinylOffsetY: clamp(Math.round((t.vinylOffsetY || 0) + dy), -350, 350) } };
+        }
+        if (selectedId === 'thumbTitle') {
+          const t = mergeThumbnailConfig(prev.thumbnail);
+          return {
+            ...prev,
+            thumbnail: {
+              ...t,
+              titleX: clamp(Math.round((t.titleX ?? CX) + dx), 100, 980),
+              titleY: clamp(Math.round((t.titleY ?? 265) + dy), 80, 1820),
+            },
+          };
+        }
+        if (selectedId === 'thumbBadge') {
+          const t = mergeThumbnailConfig(prev.thumbnail);
+          return {
+            ...prev,
+            thumbnail: {
+              ...t,
+              badgeX: clamp(Math.round((t.badgeX ?? CX) + dx), 100, 980),
+              badgeY: clamp(Math.round((t.badgeY ?? 435) + dy), 80, 1840),
+            },
+          };
+        }
+        if (selectedId.startsWith('thumbSticker:')) {
+          const stId = selectedId.slice('thumbSticker:'.length);
+          const t = mergeThumbnailConfig(prev.thumbnail);
+          return {
+            ...prev,
+            thumbnail: {
+              ...t,
+              stickers: t.stickers.map(st => st.id === stId
+                ? { ...st, x: clamp(Math.round((st.x ?? CX) + dx), 40, W - 40), y: clamp(Math.round((st.y ?? 590) + dy), 40, H - 40) }
+                : st
+              ),
+            },
+          };
         }
         return prev;
       });
@@ -286,6 +425,112 @@ export default function CanvasEditorOverlay({
         const pct = Math.round((sy.value / H) * 1000) / 1000;
         hudText = `💬 Sous-titres  Y: ${Math.round(pct * 100)}%`;
         onConfigChange(prev => ({ ...prev, afterHookPositionY: pct }));
+      } else if (id === 'thumbVinyl' && mode === 'move') {
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const baseVy = snap0.vinylY ?? DEFAULT_VINYL_Y;
+        const rawOff = clamp((t0.vinylOffsetY || 0) + dy, -350, 350);
+        const rawAbsY = baseVy + rawOff;
+        const sy = snapValue(rawAbsY, [
+          { pos: baseVy, label: 'Défaut' },
+          { pos: H / 2, label: 'Centre Y' },
+        ], noSnap);
+        hGuide = sy.guide;
+        const nOff = clamp(Math.round(sy.value - baseVy), -350, 350);
+        hudText = `💿 Vinyle (Miniature)  ΔY: ${nOff >= 0 ? '+' : ''}${nOff}px`;
+        onConfigChange(prev => ({ ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), vinylOffsetY: nOff } }));
+      } else if (id === 'thumbTitle' && mode === 'move') {
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const rawX = clamp((t0.titleX ?? CX) + dx, 100, 980);
+        const rawY = clamp((t0.titleY ?? 265) + dy, 80, 1820);
+        const sx = snapValue(rawX, [{ pos: CX, label: 'Centre X' }], noSnap);
+        const sy = snapValue(rawY, [
+          { pos: 265, label: 'Tiers haut' },
+          { pos: 150 + 80, label: 'Haut 2:3' },
+          { pos: H / 2, label: 'Centre Y' },
+          { pos: 1445, label: 'Tiers bas' },
+          { pos: 1620, label: 'Bas 2:3' },
+        ], noSnap);
+        vGuide = sx.guide;
+        hGuide = sy.guide;
+        const nx = Math.round(sx.value);
+        const ny = Math.round(sy.value);
+        hudText = `🔥 Titre  X:${nx}px  Y:${ny}px`;
+        onConfigChange(prev => ({ ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), titleX: nx, titleY: ny } }));
+      } else if (id === 'thumbTitle' && mode === 'resize') {
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const nSize = clamp(Math.round((t0.titleFontSize || 96) + (dx + dy) * 0.35), 42, 165);
+        hudText = `🔥 Titre  Taille: ${nSize}px`;
+        onConfigChange(prev => ({ ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), titleFontSize: nSize } }));
+      } else if (id === 'thumbBadge' && mode === 'move') {
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const rawX = clamp((t0.badgeX ?? CX) + dx, 100, 980);
+        const rawY = clamp((t0.badgeY ?? 435) + dy, 80, 1840);
+        const sx = snapValue(rawX, [
+          { pos: CX, label: 'Centre X' },
+          { pos: t0.titleX ?? CX, label: 'Titre X' },
+        ], noSnap);
+        const sy = snapValue(rawY, [
+          { pos: 435, label: 'Haut' },
+          { pos: H / 2, label: 'Centre Y' },
+          { pos: 1630, label: 'Tiers bas' },
+          { pos: 1710, label: 'Bas 2:3' },
+        ], noSnap);
+        vGuide = sx.guide;
+        hGuide = sy.guide;
+        const nx = Math.round(sx.value);
+        const ny = Math.round(sy.value);
+        hudText = `🏷 Badge  X:${nx}px  Y:${ny}px`;
+        onConfigChange(prev => ({ ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), badgeX: nx, badgeY: ny } }));
+      } else if (id === 'thumbBadge' && mode === 'resize') {
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const nSize = clamp(Math.round((t0.badgeFontSize || 34) + (dx + dy) * 0.2), 20, 64);
+        hudText = `🏷 Badge  Taille: ${nSize}px`;
+        onConfigChange(prev => ({ ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), badgeFontSize: nSize } }));
+      } else if (id.startsWith('thumbSticker:') && mode === 'move') {
+        const stId = id.slice('thumbSticker:'.length);
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const st0 = t0.stickers.find(s => s.id === stId);
+        if (st0) {
+          const rawX = clamp((st0.x ?? CX) + dx, 40, W - 40);
+          const rawY = clamp((st0.y ?? 590) + dy, 40, H - 40);
+          const sx = snapValue(rawX, [
+            { pos: CX, label: 'Centre X' },
+            { pos: 180, label: 'Marge G' },
+            { pos: 900, label: 'Marge D' },
+          ], noSnap);
+          const sy = snapValue(rawY, [
+            { pos: 150, label: 'Haut 2:3' },
+            { pos: H / 2, label: 'Centre Y' },
+            { pos: 1770, label: 'Bas 2:3' },
+          ], noSnap);
+          vGuide = sx.guide;
+          hGuide = sy.guide;
+          const nx = Math.round(sx.value);
+          const ny = Math.round(sy.value);
+          hudText = `✨ Sticker  X:${nx}px  Y:${ny}px`;
+          onConfigChange(prev => {
+            const tc = mergeThumbnailConfig(prev.thumbnail);
+            return {
+              ...prev,
+              thumbnail: { ...tc, stickers: tc.stickers.map(s => s.id === stId ? { ...s, x: nx, y: ny } : s) },
+            };
+          });
+        }
+      } else if (id.startsWith('thumbSticker:') && mode === 'resize') {
+        const stId = id.slice('thumbSticker:'.length);
+        const t0 = mergeThumbnailConfig(snap0.thumbnail);
+        const st0 = t0.stickers.find(s => s.id === stId);
+        if (st0) {
+          const nSize = clamp(Math.round((st0.size ?? 220) + (dx + dy) * 0.7), 60, 600);
+          hudText = `✨ Sticker  Taille: ${nSize}px`;
+          onConfigChange(prev => {
+            const tc = mergeThumbnailConfig(prev.thumbnail);
+            return {
+              ...prev,
+              thumbnail: { ...tc, stickers: tc.stickers.map(s => s.id === stId ? { ...s, size: nSize } : s) },
+            };
+          });
+        }
       }
 
       setGuides({ v: vGuide, h: hGuide });
@@ -320,12 +565,39 @@ export default function CanvasEditorOverlay({
       if (id === 'gameplay') return { ...prev, gameplayX: 30, gameplayY: 30, gameplayW: 340, gameplayH: 280 };
       if (id === 'hook') return { ...prev, hookPositionY: 0.22 };
       if (id === 'afterHook') return { ...prev, afterHookPositionY: 0.78 };
+      if (id === 'thumbVinyl') {
+        return { ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), vinylOffsetY: 0 } };
+      }
+      if (id === 'thumbTitle') {
+        return { ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), titleX: CX, titleY: 265, titleFontSize: 96 } };
+      }
+      if (id === 'thumbBadge') {
+        return { ...prev, thumbnail: { ...mergeThumbnailConfig(prev.thumbnail), badgeX: CX, badgeY: 435, badgeFontSize: 34 } };
+      }
+      if (id.startsWith('thumbSticker:')) {
+        const stId = id.slice('thumbSticker:'.length);
+        const tc = mergeThumbnailConfig(prev.thumbnail);
+        return {
+          ...prev,
+          thumbnail: {
+            ...tc,
+            stickers: tc.stickers.map((s, idx) => s.id === stId
+              ? { ...s, x: idx === 0 ? 855 : 225, y: 590, size: 220, rotation: idx === 0 ? 9 : -9 }
+              : s
+            ),
+          },
+        };
+      }
       return prev;
     });
   }, [onConfigChange]);
 
   const handleWheel = useCallback((id, e) => {
-    if (id !== 'vinyl' && id !== 'watermark') return;
+    if (
+      id !== 'vinyl' && id !== 'watermark' &&
+      id !== 'thumbTitle' && id !== 'thumbBadge' &&
+      !id.startsWith('thumbSticker:')
+    ) return;
     e.stopPropagation();
     const dir = e.deltaY < 0 ? 1 : -1;
     onConfigChange(prev => {
@@ -334,6 +606,28 @@ export default function CanvasEditorOverlay({
       }
       if (id === 'watermark') {
         return { ...prev, watermarkSize: clamp((prev.watermarkSize ?? 120) + dir * 10, 30, 400) };
+      }
+      if (id === 'thumbTitle') {
+        const tc = mergeThumbnailConfig(prev.thumbnail);
+        return { ...prev, thumbnail: { ...tc, titleFontSize: clamp((tc.titleFontSize || 96) + dir * 4, 42, 165) } };
+      }
+      if (id === 'thumbBadge') {
+        const tc = mergeThumbnailConfig(prev.thumbnail);
+        return { ...prev, thumbnail: { ...tc, badgeFontSize: clamp((tc.badgeFontSize || 34) + dir * 2, 20, 64) } };
+      }
+      if (id.startsWith('thumbSticker:')) {
+        const stId = id.slice('thumbSticker:'.length);
+        const tc = mergeThumbnailConfig(prev.thumbnail);
+        return {
+          ...prev,
+          thumbnail: {
+            ...tc,
+            stickers: tc.stickers.map(s => s.id === stId
+              ? { ...s, size: clamp((s.size ?? 220) + dir * 12, 60, 600) }
+              : s
+            ),
+          },
+        };
       }
       return prev;
     });
@@ -365,6 +659,9 @@ export default function CanvasEditorOverlay({
 
   const hookCy = H * (config.hookPositionY ?? 0.22);
   const afterHookCy = H * (config.afterHookPositionY ?? 0.78);
+  const thumbCfg = thumbnailMode ? mergeThumbnailConfig(config.thumbnail) : null;
+  const thumbBoxes = thumbnailMode ? measureThumbnailBoxes(config, thumbStickerSizes) : null;
+  const thumbVinylY = thumbnailMode ? vinylY + (Number(thumbCfg.vinylOffsetY) || 0) : vinylY;
 
   const isVisibleOutline = (id) => hoveredId === id || selectedId === id || activeDrag?.id === id;
 
@@ -454,6 +751,117 @@ export default function CanvasEditorOverlay({
         </div>
       )}
 
+      {/* ══════════════════════════════════════════════════ */}
+      {/* THUMBNAIL MODE ELEMENTS (non-destructive)          */}
+      {/* ══════════════════════════════════════════════════ */}
+      {thumbnailMode && thumbBoxes && (
+        <>
+          {/* Non-destructive Vinyl vertical offset handle */}
+          <div
+            onMouseEnter={() => setHoveredId('thumbVinyl')}
+            onMouseLeave={() => setHoveredId(h => h === 'thumbVinyl' ? null : h)}
+            onMouseDown={(e) => startDrag('thumbVinyl', 'move', e)}
+            onDoubleClick={(e) => handleReset('thumbVinyl', e)}
+            style={{
+              position: 'absolute',
+              left: (vinylX - vinylR) * s,
+              top: (thumbVinylY - vinylR) * s,
+              width: vinylR * 2 * s,
+              height: vinylR * 2 * s,
+              borderRadius: '50%',
+              cursor: 'ns-resize',
+              zIndex: 9,
+              ...outlineStyle('thumbVinyl'),
+            }}
+          >
+            {isVisibleOutline('thumbVinyl') && !activeDrag && tagPill(`💿 Vinyle (Miniature ↕) • 2×clic = reset`)}
+          </div>
+
+          {/* Giant Hook Title */}
+          {thumbBoxes.title && (
+            <div
+              onMouseEnter={() => setHoveredId('thumbTitle')}
+              onMouseLeave={() => setHoveredId(h => h === 'thumbTitle' ? null : h)}
+              onMouseDown={(e) => startDrag('thumbTitle', 'move', e)}
+              onDoubleClick={(e) => handleReset('thumbTitle', e)}
+              onWheel={(e) => handleWheel('thumbTitle', e)}
+              style={{
+                position: 'absolute',
+                left: thumbBoxes.title.x * s,
+                top: thumbBoxes.title.y * s,
+                width: thumbBoxes.title.w * s,
+                height: thumbBoxes.title.h * s,
+                borderRadius: 8,
+                cursor: activeDrag?.id === 'thumbTitle' ? 'grabbing' : 'grab',
+                zIndex: 17,
+                ...outlineStyle('thumbTitle'),
+              }}
+            >
+              {isVisibleOutline('thumbTitle') && !activeDrag && tagPill(`🔥 Titre Hook • molette = taille • 2×clic = reset`, thumbBoxes.title.y * s < 28)}
+              {isVisibleOutline('thumbTitle') && cornerHandle('thumbTitle', 'resize')}
+            </div>
+          )}
+
+          {/* Pill Badge */}
+          {thumbBoxes.badge && (
+            <div
+              onMouseEnter={() => setHoveredId('thumbBadge')}
+              onMouseLeave={() => setHoveredId(h => h === 'thumbBadge' ? null : h)}
+              onMouseDown={(e) => startDrag('thumbBadge', 'move', e)}
+              onDoubleClick={(e) => handleReset('thumbBadge', e)}
+              onWheel={(e) => handleWheel('thumbBadge', e)}
+              style={{
+                position: 'absolute',
+                left: thumbBoxes.badge.x * s,
+                top: thumbBoxes.badge.y * s,
+                width: thumbBoxes.badge.w * s,
+                height: thumbBoxes.badge.h * s,
+                borderRadius: 999,
+                cursor: activeDrag?.id === 'thumbBadge' ? 'grabbing' : 'grab',
+                zIndex: 17,
+                ...outlineStyle('thumbBadge'),
+              }}
+            >
+              {isVisibleOutline('thumbBadge') && !activeDrag && tagPill(`🏷 Badge • molette = taille • 2×clic = reset`, thumbBoxes.badge.y * s < 28)}
+              {isVisibleOutline('thumbBadge') && cornerHandle('thumbBadge', 'resize')}
+            </div>
+          )}
+
+          {/* PNG Stickers (up to 2) */}
+          {thumbBoxes.stickers.map((sb) => {
+            const stKey = `thumbSticker:${sb.id}`;
+            return (
+              <div
+                key={sb.id}
+                onMouseEnter={() => setHoveredId(stKey)}
+                onMouseLeave={() => setHoveredId(h => h === stKey ? null : h)}
+                onMouseDown={(e) => startDrag(stKey, 'move', e)}
+                onDoubleClick={(e) => handleReset(stKey, e)}
+                onWheel={(e) => handleWheel(stKey, e)}
+                style={{
+                  position: 'absolute',
+                  left: sb.x * s,
+                  top: sb.y * s,
+                  width: sb.w * s,
+                  height: sb.h * s,
+                  borderRadius: 8,
+                  cursor: activeDrag?.id === stKey ? 'grabbing' : 'grab',
+                  zIndex: 18,
+                  ...outlineStyle(stKey),
+                }}
+              >
+                {isVisibleOutline(stKey) && !activeDrag && tagPill(`✨ Sticker ${sb.index + 1} • molette = taille • 2×clic = reset`, sb.y * s < 28)}
+                {isVisibleOutline(stKey) && cornerHandle(stKey, 'resize')}
+              </div>
+            );
+          })}
+        </>
+      )}
+
+      {/* ══════════════════════════════════════════════════ */}
+      {/* VIDEO MODE ELEMENTS                                */}
+      {/* ══════════════════════════════════════════════════ */}
+      {!thumbnailMode && (<>
       {/* ── 1. VINYL ── */}
       <div
         onMouseEnter={() => setHoveredId('vinyl')}
@@ -614,6 +1022,7 @@ export default function CanvasEditorOverlay({
           {isVisibleOutline('watermark') && cornerHandle('watermark', 'resize')}
         </div>
       )}
+      </>)}
     </div>
   );
 }

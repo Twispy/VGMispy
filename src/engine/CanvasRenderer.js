@@ -5,6 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { getSubtitleTiming, getEffectiveExportDuration, isVoiceSyncActive } from './timelineUtils';
+import { mergeThumbnailConfig, buildSimulatedSpectrum, drawThumbnailLayers } from './thumbnailUtils';
 
 const W = 1080;
 const H = 1920;
@@ -40,6 +41,15 @@ export function createRenderer(canvas) {
   let brollMediaMap = {};   // { [insertId]: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement }
   let ttsSync = null;       // ElevenLabs parsed word-level alignment
   let ttsAudioEl = null;    // Live preview HTMLAudioElement for sample-accurate zero-drift voice sync
+
+  // ── Thumbnail 9:16 Studio state (zero overhead when thumbnailMode is false) ──
+  let thumbnailMode = false;
+  let inThumbRender = false;
+  let thumbAudioSnapshot = null;
+  let thumbSimCacheKey = '';
+  let thumbSimSnapshot = null;
+  let thumbStickerImages = {};
+  const thumbStickerCache = new Map();
 
   // Offscreen canvases for blur & caching
   const bgOffscreen = document.createElement('canvas');
@@ -226,6 +236,18 @@ export function createRenderer(canvas) {
 
   function setTtsAudioElement(el) {
     ttsAudioEl = el || null;
+  }
+
+  function setThumbnailMode(enabled) {
+    thumbnailMode = Boolean(enabled);
+  }
+
+  function setThumbnailAudioSnapshot(snapshot) {
+    thumbAudioSnapshot = snapshot || null;
+  }
+
+  function setThumbnailStickers(map) {
+    thumbStickerImages = map || {};
   }
 
   function startFadeIn(durationSec = FADE_DURATION) {
@@ -427,18 +449,30 @@ export function createRenderer(canvas) {
     const { bass, mid, treble } = bands;
     const energy = bass * 0.5 + mid * 0.3 + treble * 0.2;
 
-    // Update blob points (framerate-independent)
-    const frameScale = Math.min(dt * 60, 2.5);
-    const damping = Math.pow(0.90, frameScale);
-    blobPoints.forEach((p) => {
-      const targetRadius = 420
-        + bass * 90 * Math.sin(time * 1.8 + p.baseOffset)
-        + mid * 55 * Math.cos(time * 2.5 + p.baseOffset * 1.5)
-        + treble * 30 * Math.sin(time * 4 + p.baseOffset * 2.2);
+    // Update blob points (framerate-independent; frozen deterministically in thumbnail mode)
+    const activeBlobPts = inThumbRender
+      ? blobPoints.map((p) => ({
+          angle: p.angle,
+          radius: 420
+            + bass * 85 * Math.sin(1.2 + p.baseOffset)
+            + mid * 48 * Math.cos(1.9 + p.baseOffset * 1.5)
+            + treble * 24 * Math.sin(2.8 + p.baseOffset * 2.2),
+        }))
+      : blobPoints;
 
-      p.velocity = (p.velocity + (targetRadius - p.radius) * 0.05 * frameScale) * damping;
-      p.radius += p.velocity * frameScale;
-    });
+    if (!inThumbRender) {
+      const frameScale = Math.min(dt * 60, 2.5);
+      const damping = Math.pow(0.90, frameScale);
+      blobPoints.forEach((p) => {
+        const targetRadius = 420
+          + bass * 90 * Math.sin(time * 1.8 + p.baseOffset)
+          + mid * 55 * Math.cos(time * 2.5 + p.baseOffset * 1.5)
+          + treble * 30 * Math.sin(time * 4 + p.baseOffset * 2.2);
+
+        p.velocity = (p.velocity + (targetRadius - p.radius) * 0.05 * frameScale) * damping;
+        p.radius += p.velocity * frameScale;
+      });
+    }
 
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
@@ -454,7 +488,7 @@ export function createRenderer(canvas) {
 
       // Build blob path
       ctx.beginPath();
-      const pts = blobPoints;
+      const pts = activeBlobPts;
       const n = pts.length;
 
       const firstX = Math.cos(pts[0].angle) * pts[0].radius;
@@ -541,6 +575,70 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
+  // ── Precomputed deterministic vinyl splatter & galaxy stars (zero per-frame GC) ──
+  const SPLATTER_MARKS = Array.from({ length: 42 }, (_, i) => {
+    const golden = i * 2.3999632; // golden angle distribution
+    const rNorm = 0.38 + ((i * 37) % 100) / 100 * 0.56;
+    const lenNorm = 0.08 + ((i * 53) % 100) / 100 * 0.24;
+    const widthNorm = 0.018 + ((i * 29) % 100) / 100 * 0.036;
+    const kind = i % 5 === 0 ? 'white' : (i % 2 === 0 ? 'accent' : 'secondary');
+    return { angle: golden, rNorm, lenNorm, widthNorm, kind };
+  });
+
+  const GALAXY_STARS = Array.from({ length: 64 }, (_, i) => {
+    const angle = i * 2.3999632 + 0.5;
+    const rNorm = 0.39 + ((i * 61 + 17) % 100) / 100 * 0.57;
+    const size = 1.2 + ((i * 19) % 10) * 0.32;
+    const bright = 0.45 + ((i * 23) % 10) * 0.055;
+    const tint = i % 7 === 0 ? 'accent' : (i % 11 === 0 ? 'secondary' : 'white');
+    return { angle, rNorm, size, bright, tint };
+  });
+
+  // ── Shared cartridge helpers (Floppy 3.5" & MiniDisc) ──
+  function isSquareCartridgeStyle(style) {
+    return style === 'floppy' || style === 'minidisc';
+  }
+
+  function getCartridgeMotion() {
+    if (inThumbRender) {
+      return { floatY: 0, tilt: 0, breath: 1, sheenPhase: 0.42 };
+    }
+    const floatY = Math.sin(time * 1.55) * 6;
+    const tilt = Math.sin(time * 1.1) * 0.022; // gentle ~1.25° living sway
+    const breath = 1 + bands.bass * 0.026 + eqKickPunch * 0.022;
+    const sheenPhase = (time * 0.24) % 1;
+    return { floatY, tilt, breath, sheenPhase };
+  }
+
+  function traceCartridgeOutline(half, chamfer, rad, inset = 0) {
+    const h = half - inset;
+    const ch = Math.max(6, chamfer - inset * 0.45);
+    const rr = Math.max(3, rad - inset * 0.25);
+    ctx.beginPath();
+    ctx.moveTo(-h + rr, -h);
+    ctx.lineTo(h - ch, -h);
+    ctx.lineTo(h, -h + ch);
+    ctx.lineTo(h, h - rr);
+    ctx.arcTo(h, h, h - rr, h, rr);
+    ctx.lineTo(-h + rr, h);
+    ctx.arcTo(-h, h, -h, h - rr, rr);
+    ctx.lineTo(-h, -h + rr);
+    ctx.arcTo(-h, -h, -h + rr, -h, rr);
+    ctx.closePath();
+  }
+
+  // Draws coverImg upright inside a rounded rectangle, respecting coverZoom / coverPanX / coverPanY
+  function drawCoverInRect(rx, ry, rw, rh) {
+    const coverZoom = config.coverZoom ?? 1;
+    const coverPanX = (config.coverPanX ?? 0) * (rw / Math.max(VINYL_RADIUS * 0.8, 1));
+    const coverPanY = (config.coverPanY ?? 0) * (rh / Math.max(VINYL_RADIUS * 0.8, 1));
+    const drawW = rw * coverZoom;
+    const drawH = rh * coverZoom;
+    const drawX = rx - (drawW - rw) / 2 + coverPanX;
+    const drawY = ry - (drawH - rh) / 2 + coverPanY;
+    drawImageCover(ctx, coverImg, drawX, drawY, drawW, drawH);
+  }
+
   function drawVinyl() {
     const { bass, mid } = bands;
 
@@ -572,8 +670,8 @@ export function createRenderer(canvas) {
     ctx.translate(vinylX, vinylY);
     ctx.scale(vinylScale, vinylScale);
 
-    // ── Outer glow (audio reactive, drawn before rotation) ──
-    if (bass > 0.1) {
+    // ── Outer glow (audio reactive — follows square cartridge contour for Floppy/MiniDisc, circle for discs) ──
+    if (bass > 0.1 && !isSquareCartridgeStyle(discStyle)) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(0, 0, r + 4, 0, Math.PI * 2);
@@ -587,16 +685,777 @@ export function createRenderer(canvas) {
     }
 
     // ═══════════════════════════════════════════════════
-    // STYLE 4 & 5: OPTICAL DISCS — CD HOLOGRAPHIQUE / PS1 NOIR
+    // STYLE: 3.5" FLOPPY DISK (upright rectangular cover sticker + sliding shutter + drive LED)
     // ═══════════════════════════════════════════════════
-    if (discStyle === 'cd' || discStyle === 'cd-ps1') {
-      const isPS1 = discStyle === 'cd-ps1';
+    if (discStyle === 'floppy') {
+      const half = r * 0.96;
+      const chamfer = r * 0.16;
+      const rad = r * 0.055;
+      const flAccent = config.accentColor || '#38bdf8';
+      const motion = getCartridgeMotion();
+
+      ctx.translate(0, motion.floatY);
+      ctx.rotate(motion.tilt);
+      ctx.scale(motion.breath, motion.breath);
+
+      // Audio-reactive outer glow hugging the chamfered square floppy silhouette
+      if (bass > 0.08) {
+        ctx.save();
+        traceCartridgeOutline(half + 4, chamfer + 1, rad + 2, 0);
+        ctx.strokeStyle = rgba(flAccent, bass * 0.42);
+        ctx.lineWidth = 4 + bass * 10;
+        ctx.shadowColor = flAccent;
+        ctx.shadowBlur = 28 + bass * 38;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.restore();
+      }
+
+      // Plastic dark charcoal/navy 3.5" shell
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.68)';
+      ctx.shadowBlur = 34;
+      ctx.shadowOffsetY = 14;
+      traceCartridgeOutline(half, chamfer, rad, 0);
+      const bodyGrad = ctx.createLinearGradient(-half, -half, half, half);
+      bodyGrad.addColorStop(0, '#232838');
+      bodyGrad.addColorStop(0.5, '#151926');
+      bodyGrad.addColorStop(1, '#0b0e17');
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+      ctx.restore();
+
+      // Subtle molded plastic bevel border + inner rim
+      traceCartridgeOutline(half, chamfer, rad, 0);
+      ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      traceCartridgeOutline(half, chamfer, rad, 5);
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Molded directional insert triangle & grip ridges top-left
+      ctx.save();
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      const triX = -half + r * 0.14;
+      const triY = -half + r * 0.12;
+      ctx.beginPath();
+      ctx.moveTo(triX, triY);
+      ctx.lineTo(triX - 10, triY + 16);
+      ctx.lineTo(triX + 10, triY + 16);
+      ctx.closePath();
+      ctx.fill();
+
+      // Drive activity LED (pulses bright on audio kicks like a real PC-98 / Win95 floppy drive!)
+      const ledOn = inThumbRender ? 0.85 : Math.min(1, bass * 1.15 + eqKickPunch * 1.2);
+      const ledX = -half + r * 0.14;
+      const ledY = -half + r * 0.34;
+      ctx.beginPath();
+      ctx.arc(ledX, ledY, 7, 0, Math.PI * 2);
+      ctx.fillStyle = '#090b10';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(ledX, ledY, 4.8, 0, Math.PI * 2);
+      ctx.fillStyle = ledOn > 0.25 ? flAccent : rgba(flAccent, 0.28);
+      if (ledOn > 0.25) {
+        ctx.shadowColor = flAccent;
+        ctx.shadowBlur = 14 + ledOn * 14;
+      }
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+
+      // Recessed metal shutter track bay
+      const trackW = half * 1.26;
+      const trackH = half * 0.56;
+      const trackX = -half * 0.58;
+      const trackY = -half + 2;
+      ctx.save();
+      roundRect(ctx, trackX, trackY, trackW, trackH, 8);
+      ctx.fillStyle = '#0a0c14';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Subtle sliding metallic shutter (slides gently on strong bass beats!)
+      const shutterKick = inThumbRender ? 0 : Math.min(18, eqKickPunch * 16 + Math.max(0, bass - 0.35) * 18);
+      const shutW = half * 0.96;
+      const shutH = trackH - 2;
+      const shutX = trackX + (trackW - shutW) * 0.72 - shutterKick;
+      const shutY = trackY;
+
+      // Dark magnetic disk window revealed in track beneath shutter
+      const slotX = trackX + trackW * 0.62;
+      const slotW = shutW * 0.22;
+      roundRect(ctx, slotX, shutY + shutH * 0.14, slotW, shutH * 0.72, 5);
+      ctx.fillStyle = '#06070c';
+      ctx.fill();
+      // Subtle magnetic sheen lines inside window
+      const magGrad = ctx.createLinearGradient(slotX, shutY, slotX + slotW, shutY + shutH);
+      magGrad.addColorStop(0, 'rgba(255,255,255,0.03)');
+      magGrad.addColorStop(0.5, rgba(flAccent, 0.22 + bass * 0.25));
+      magGrad.addColorStop(1, 'rgba(255,255,255,0.03)');
+      ctx.fillStyle = magGrad;
+      ctx.fill();
+
+      // Brushed metal shutter plate
+      roundRect(ctx, shutX, shutY, shutW, shutH, 8);
+      const mGrad = ctx.createLinearGradient(shutX, shutY, shutX + shutW, shutY + shutH);
+      mGrad.addColorStop(0, '#94a3b8');
+      mGrad.addColorStop(0.32, '#e2e8f0');
+      mGrad.addColorStop(0.62, '#cbd5e1');
+      mGrad.addColorStop(1, '#64748b');
+      ctx.fillStyle = mGrad;
+      ctx.fill();
+
+      // Animated diagonal metallic sheen across shutter
+      ctx.save();
+      roundRect(ctx, shutX, shutY, shutW, shutH, 8);
+      ctx.clip();
+      const sPos = (motion.sheenPhase * 2.2 - 0.6) * shutW;
+      const sGrad = ctx.createLinearGradient(shutX + sPos - 55, shutY, shutX + sPos + 55, shutY + shutH);
+      sGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      sGrad.addColorStop(0.5, 'rgba(255,255,255,0.48)');
+      sGrad.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = sGrad;
+      ctx.fillRect(shutX, shutY, shutW, shutH);
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 2;
+      roundRect(ctx, shutX, shutY, shutW, shutH, 8);
+      ctx.stroke();
+
+      // Shutter read/write aperture cutout
+      roundRect(ctx, shutX + shutW * 0.62, shutY + shutH * 0.16, shutW * 0.22, shutH * 0.68, 5);
+      ctx.fillStyle = '#090b12';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Embossed HD mark on metal shutter
+      ctx.fillStyle = 'rgba(15,23,42,0.48)';
+      ctx.font = `900 ${Math.round(r * 0.075)}px 'Space Mono', monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('3.5"', shutX + 16, shutY + shutH * 0.38);
+      ctx.font = `700 ${Math.round(r * 0.055)}px 'Space Mono', monospace`;
+      ctx.fillText('HIGH DENSITY', shutX + 16, shutY + shutH * 0.66);
+      ctx.restore();
+
+      // Write-protect & HD corner holes
+      ctx.fillStyle = '#05060b';
+      roundRect(ctx, -half + 18, half - 42, 20, 20, 3);
+      ctx.fill();
+      roundRect(ctx, half - 38, half - 42, 20, 20, 3);
+      ctx.fill();
+
+      // ── Large Rectangular Recessed Sticker Label (full upright cover art — ZERO spinning circle!) ──
+      const lblW = half * 1.54;
+      const lblH = half * 1.24;
+      const lblX = -lblW / 2;
+      const lblY = half - lblH - 6;
+      const stripeH = Math.round(lblH * 0.17);
+
+      ctx.save();
+      roundRect(ctx, lblX, lblY, lblW, lblH, 12);
+      ctx.fillStyle = '#f4f1ea';
+      ctx.fill();
+      ctx.clip();
+
+      // Top colored header band on floppy sticker
+      ctx.fillStyle = flAccent;
+      ctx.fillRect(lblX, lblY, lblW, stripeH);
+      ctx.fillStyle = contrastInkFor(flAccent);
+      ctx.font = `900 ${Math.round(r * 0.08)}px 'Space Mono', monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('HD 1.44MB • VGM', lblX + 16, lblY + stripeH / 2 + 1);
+      ctx.textAlign = 'right';
+      ctx.fillText(config.gameYear || 'DOS', lblX + lblW - 16, lblY + stripeH / 2 + 1);
+
+      // Cover art printed cleanly in the rectangular sticker body
+      const artX = lblX;
+      const artY = lblY + stripeH;
+      const artW = lblW;
+      const artH = lblH - stripeH;
+
+      if (coverImg) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(artX, artY, artW, artH);
+        ctx.clip();
+        drawCoverInRect(artX, artY, artW, artH);
+        // Subtle glossy paper sticker sheen
+        const pSheen = ctx.createLinearGradient(artX, artY, artX + artW, artY + artH);
+        pSheen.addColorStop(0, 'rgba(255,255,255,0.14)');
+        pSheen.addColorStop(0.45, 'rgba(255,255,255,0)');
+        pSheen.addColorStop(1, 'rgba(0,0,0,0.18)');
+        ctx.fillStyle = pSheen;
+        ctx.fillRect(artX, artY, artW, artH);
+        ctx.restore();
+      } else {
+        // Classic ruled floppy paper sticker fallback
+        ctx.strokeStyle = 'rgba(0,0,0,0.10)';
+        ctx.lineWidth = 1.5;
+        for (let ly = artY + 34; ly < lblY + lblH - 12; ly += 32) {
+          ctx.beginPath();
+          ctx.moveTo(lblX + 18, ly);
+          ctx.lineTo(lblX + lblW - 18, ly);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#18181b';
+        ctx.font = `900 ${Math.round(r * 0.11)}px 'Space Mono', monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText((config.gameName || 'VGM FLOPPY').toUpperCase().slice(0, 18), 0, artY + artH * 0.42);
+        ctx.fillStyle = rgba(flAccent, 0.9);
+        ctx.font = `700 ${Math.round(r * 0.075)}px 'Space Mono', monospace`;
+        ctx.fillText('DISK 01 / SOUNDTRACK', 0, artY + artH * 0.65);
+      }
+
+      // Thin crisp divider line between stripe and art
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.fillRect(lblX, artY, lblW, 2);
+      ctx.restore();
+
+      // Recessed sticker perimeter border
+      roundRect(ctx, lblX, lblY, lblW, lblH, 12);
+      ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      ctx.restore();
+      return;
+    }
+
+    // ═══════════════════════════════════════════════════
+    // STYLE: SAWBLADE / MECHA BOSS DISC (18 metallic gear teeth + ember core)
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'disc-sawblade') {
+      const sawAcc = config.accentColor || '#f97316';
+      const sawSec = config.secondaryColor || '#ef4444';
+      const teeth = 18;
+      const outerR = r * 1.03;
+      const rootR  = r * 0.88;
+
+      ctx.save();
+      ctx.rotate(rotation * 1.35);
+
+      // Razor-beveled sawblade silhouette
+      ctx.beginPath();
+      for (let i = 0; i < teeth; i++) {
+        const a0 = (i / teeth) * Math.PI * 2;
+        const aTip = a0 + (0.28 / teeth) * Math.PI * 2;
+        const aBack = a0 + (0.85 / teeth) * Math.PI * 2;
+        const x0 = Math.cos(a0) * rootR;
+        const y0 = Math.sin(a0) * rootR;
+        const xt = Math.cos(aTip) * outerR;
+        const yt = Math.sin(aTip) * outerR;
+        const xb = Math.cos(aBack) * rootR;
+        const yb = Math.sin(aBack) * rootR;
+        if (i === 0) ctx.moveTo(x0, y0);
+        else ctx.lineTo(x0, y0);
+        ctx.lineTo(xt, yt);
+        ctx.lineTo(xb, yb);
+      }
+      ctx.closePath();
+
+      const steelGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, outerR);
+      steelGrad.addColorStop(0, '#18181f');
+      steelGrad.addColorStop(0.55, '#2d3140');
+      steelGrad.addColorStop(0.84, '#475569');
+      steelGrad.addColorStop(1, '#94a3b8');
+      ctx.fillStyle = steelGrad;
+      ctx.fill();
+
+      ctx.strokeStyle = rgba(sawAcc, 0.72 + bass * 0.28);
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Glowing heated-metal vents / cutout slots
+      for (let k = 0; k < 6; k++) {
+        const a = (k / 6) * Math.PI * 2;
+        ctx.save();
+        ctx.rotate(a);
+        roundRect(ctx, r * 0.50, -9, r * 0.26, 18, 9);
+        ctx.fillStyle = rgba(sawSec, 0.45 + bass * 0.5);
+        ctx.shadowColor = sawAcc;
+        ctx.shadowBlur = 16;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Glowing inner energy ring
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.44, 0, Math.PI * 2);
+      ctx.strokeStyle = sawAcc;
+      ctx.lineWidth = 4 + bass * 4;
+      ctx.shadowColor = sawAcc;
+      ctx.shadowBlur = 22;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // Center artwork
+      const artR = Math.max(labelR, r * 0.38);
+      ctx.beginPath();
+      ctx.arc(0, 0, artR, 0, Math.PI * 2);
+      if (coverImg) {
+        ctx.save();
+        ctx.clip();
+        if (!config.rotateCover) ctx.rotate(-rotation * 1.35);
+        drawCoverInCircle(artR, artR / Math.max(labelR, 1));
+        ctx.restore();
+      } else {
+        drawDefaultLabel(artR, 'BOSS');
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, artR, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.restore();
+      ctx.restore();
+      return;
+    }
+
+    // ═══════════════════════════════════════════════════
+    // STYLE: SEGA GD-ROM / DREAMCAST SPIRAL DISC
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'cd-gdrom') {
       const holeR = r * 0.145;
-      const innerClampR = r * 0.31;
+      const clampR = r * 0.31;
+      const spiralCol = config.accentColor || '#f97316';
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2, true);
+      ctx.clip('evenodd');
+
+      // Gleaming silver-white optical base
+      const gdGrad = ctx.createRadialGradient(0, 0, clampR, 0, 0, r);
+      gdGrad.addColorStop(0, '#e2e8f0');
+      gdGrad.addColorStop(0.55, '#f8fafc');
+      gdGrad.addColorStop(0.85, '#cbd5e1');
+      gdGrad.addColorStop(1, '#94a3b8');
+      ctx.fillStyle = gdGrad;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // Subtle translucent cover art printed in upper optical ring
+      if (coverImg) {
+        ctx.save();
+        if (config.rotateCover) ctx.rotate(rotation);
+        ctx.globalAlpha = 0.62;
+        drawCoverInCircle(r * 0.90, (r * 0.90) / Math.max(labelR, 1));
+        ctx.globalAlpha = 1;
+        ctx.restore();
+      }
+
+      // Iconic rotating Archimedean Sega spiral swirl!
+      ctx.save();
+      ctx.rotate(rotation);
+      ctx.beginPath();
+      const turns = 2.6;
+      const steps = 110;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const a = t * Math.PI * 2 * turns;
+        const sr = clampR * 1.12 + t * (r * 0.88 - clampR * 1.12);
+        const sx = Math.cos(a) * sr;
+        const sy = Math.sin(a) * sr;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.strokeStyle = rgba(spiralCol, 0.88);
+      ctx.lineWidth = r * 0.055;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.restore();
+
+      // Glossy diagonal specular sheen
+      const sp = ctx.createLinearGradient(-r, -r * 0.7, r, r * 0.7);
+      sp.addColorStop(0, 'rgba(255,255,255,0)');
+      sp.addColorStop(0.47, 'rgba(255,255,255,0.05)');
+      sp.addColorStop(0.5, 'rgba(255,255,255,0.42)');
+      sp.addColorStop(0.53, 'rgba(255,255,255,0.05)');
+      sp.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = sp;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // Clear inner clamp ring
+      ctx.beginPath();
+      ctx.arc(0, 0, clampR, 0, Math.PI * 2);
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2, true);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+      ctx.fill('evenodd');
+      ctx.restore();
+
+      // Outer & inner crisp borders
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.68)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.restore();
+      return;
+    }
+
+    // ═══════════════════════════════════════════════════
+    // STYLE: MINIDISC / SONY MD CARTRIDGE (upright rectangular label + translucent shell + live VU LEDs)
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'minidisc') {
+      const half = r * 0.96;
+      const chamfer = r * 0.21;
+      const rad = r * 0.075;
+      const mdAccent = config.accentColor || '#38bdf8';
+      const mdSec = config.secondaryColor || mdAccent;
+      const motion = getCartridgeMotion();
+
+      ctx.translate(0, motion.floatY);
+      ctx.rotate(motion.tilt);
+      ctx.scale(motion.breath, motion.breath);
+
+      // Audio-reactive outer glow hugging the beveled MiniDisc silhouette
+      if (bass > 0.08) {
+        ctx.save();
+        traceCartridgeOutline(half + 4, chamfer + 1, rad + 2, 0);
+        ctx.strokeStyle = rgba(mdAccent, bass * 0.42);
+        ctx.lineWidth = 4 + bass * 10;
+        ctx.shadowColor = mdAccent;
+        ctx.shadowBlur = 28 + bass * 38;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.restore();
+      }
+
+      // Cartridge drop shadow + smoked translucent tinted polycarbonate shell
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.62)';
+      ctx.shadowBlur = 34;
+      ctx.shadowOffsetY = 14;
+      traceCartridgeOutline(half, chamfer, rad, 0);
+      const shellGrad = ctx.createLinearGradient(-half, -half, half, half);
+      shellGrad.addColorStop(0, rgba(mdAccent, 0.34));
+      shellGrad.addColorStop(0.45, 'rgba(13, 18, 34, 0.84)');
+      shellGrad.addColorStop(1, rgba(mdSec, 0.28));
+      ctx.fillStyle = shellGrad;
+      ctx.fill();
+      ctx.restore();
+
+      // Subtle translucent internal details (glimmering optical disc visible ONLY through plastic margins)
+      ctx.save();
+      traceCartridgeOutline(half, chamfer, rad, 4);
+      ctx.clip();
+
+      // Faint iridescent optical reflection inside the translucent plastic body
+      const optGrad = ctx.createRadialGradient(half * 0.15, 0, r * 0.25, half * 0.15, 0, r * 0.92);
+      optGrad.addColorStop(0, 'rgba(255,255,255,0.04)');
+      optGrad.addColorStop(0.72, rgba(mdAccent, 0.16 + bass * 0.14));
+      optGrad.addColorStop(0.92, rgba(mdSec, 0.20 + mid * 0.14));
+      optGrad.addColorStop(1, 'rgba(255,255,255,0.02)');
+      ctx.fillStyle = optGrad;
+      ctx.fillRect(-half, -half, half * 2, half * 2);
+
+      // Molded internal grip lines at bottom-left
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 2;
+      for (let g = 0; g < 4; g++) {
+        const gy = half - 28 - g * 8;
+        ctx.beginPath();
+        ctx.moveTo(-half + 18, gy);
+        ctx.lineTo(-half + 64, gy);
+        ctx.stroke();
+      }
+
+      // ── Right-side brushed aluminum sliding shutter plate ──
+      const shutW = half * 0.44;
+      const shutH = half * 1.18;
+      const shutX = half - shutW + 2;
+      const shutY = -shutH / 2 + half * 0.06;
+      const shutGrad = ctx.createLinearGradient(shutX, shutY, shutX + shutW, shutY + shutH);
+      shutGrad.addColorStop(0, '#cbd5e1');
+      shutGrad.addColorStop(0.42, '#f1f5f9');
+      shutGrad.addColorStop(0.72, '#94a3b8');
+      shutGrad.addColorStop(1, '#64748b');
+      ctx.fillStyle = shutGrad;
+      roundRect(ctx, shutX, shutY, shutW + 8, shutH, 6);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Subtle vertical brushed grooves on metal shutter
+      ctx.strokeStyle = 'rgba(15,23,42,0.18)';
+      ctx.lineWidth = 1.5;
+      for (let gx = shutX + 14; gx < half - 10; gx += 12) {
+        ctx.beginPath();
+        ctx.moveTo(gx, shutY + 14);
+        ctx.lineTo(gx, shutY + shutH - 14);
+        ctx.stroke();
+      }
+
+      // Small embossed "MD" shutter arrow
+      ctx.fillStyle = 'rgba(15,23,42,0.52)';
+      ctx.font = `800 ${Math.round(r * 0.055)}px 'Space Mono', monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('74 MIN', shutX + shutW * 0.5, shutY + shutH * 0.5);
+
+      // ── Left/Center Upright Rectangular Sticker Label (authentic Sony MD layout — ZERO spinning circle!) ──
+      const artX = -half + half * 0.11;
+      const artY = -half + half * 0.28;
+      const artW = half * 1.32;
+      const artH = half * 1.44;
+
+      ctx.save();
+      roundRect(ctx, artX, artY, artW, artH, 12);
+      ctx.fillStyle = '#0e1222';
+      ctx.fill();
+      ctx.clip();
+
+      if (coverImg) {
+        drawCoverInRect(artX, artY, artW, artH);
+      } else {
+        const fb = ctx.createLinearGradient(artX, artY, artX + artW, artY + artH);
+        fb.addColorStop(0, rgba(mdAccent, 0.55));
+        fb.addColorStop(1, '#101528');
+        ctx.fillStyle = fb;
+        ctx.fillRect(artX, artY, artW, artH);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `900 ${Math.round(r * 0.13)}px 'Outfit', sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('MINIDISC', artX + artW / 2, artY + artH * 0.44);
+        ctx.fillStyle = rgba(mdAccent, 0.95);
+        ctx.font = `700 ${Math.round(r * 0.068)}px 'Space Mono', monospace`;
+        ctx.fillText('DIGITAL AUDIO • VGM', artX + artW / 2, artY + artH * 0.60);
+      }
+
+      // Subtle glossy sticker top-edge highlight + bottom-caption strip
+      const lblSheen = ctx.createLinearGradient(artX, artY, artX + artW, artY + artH);
+      lblSheen.addColorStop(0, 'rgba(255,255,255,0.16)');
+      lblSheen.addColorStop(0.42, 'rgba(255,255,255,0)');
+      lblSheen.addColorStop(1, 'rgba(0,0,0,0.22)');
+      ctx.fillStyle = lblSheen;
+      ctx.fillRect(artX, artY, artW, artH);
+      ctx.restore();
+
+      // Recessed sticker border
+      roundRect(ctx, artX, artY, artW, artH, 12);
+      ctx.strokeStyle = 'rgba(255,255,255,0.34)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Animated holographic diagonal polycarbonate sweep across the whole cartridge
+      const sweepOffset = (motion.sheenPhase * 2.6 - 0.8) * half * 2;
+      const sheen = ctx.createLinearGradient(
+        -half + sweepOffset - 90, -half,
+        -half + sweepOffset + 90, half
+      );
+      sheen.addColorStop(0, 'rgba(255,255,255,0)');
+      sheen.addColorStop(0.45, rgba(mdAccent, 0.12));
+      sheen.addColorStop(0.5, 'rgba(255,255,255,0.24)');
+      sheen.addColorStop(0.55, rgba(mdSec, 0.12));
+      sheen.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = sheen;
+      ctx.fillRect(-half, -half, half * 2, half * 2);
+      ctx.restore(); // end inner cartridge clip
+
+      // Top bezel: molded MD badge + 8-segment live audio-reactive LED VU meter!
+      ctx.save();
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.font = `900 ${Math.round(r * 0.105)}px 'Space Mono', monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const topBarY = -half + half * 0.145;
+      ctx.fillText('MD', -half + half * 0.11, topBarY);
+
+      // 8-segment micro-VU LED strip along the top translucent bezel
+      const vuCount = 8;
+      const vuStartX = -half + half * 0.42;
+      const vuSegW = Math.round(half * 0.082);
+      const vuGap = Math.round(half * 0.028);
+      const vuH = 9;
+      const vuEnergy = inThumbRender ? 0.78 : Math.min(1, bass * 0.85 + mid * 0.45 + eqKickPunch * 0.45);
+      const litSegs = Math.round(vuEnergy * vuCount);
+      for (let i = 0; i < vuCount; i++) {
+        const sx = vuStartX + i * (vuSegW + vuGap);
+        const lit = i < litSegs;
+        roundRect(ctx, sx, topBarY - vuH / 2, vuSegW, vuH, 2);
+        if (lit) {
+          const segCol = i >= 6 ? '#ffffff' : (i >= 4 ? mdSec : mdAccent);
+          ctx.fillStyle = segCol;
+          ctx.shadowColor = segCol;
+          ctx.shadowBlur = 10;
+        } else {
+          ctx.fillStyle = 'rgba(255,255,255,0.12)';
+          ctx.shadowBlur = 0;
+        }
+        ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+
+      // Bottom bezel: clean vector insert triangle + INSERT label
+      const botY = half - half * 0.11;
+      const triX = -half + half * 0.14;
+      ctx.fillStyle = 'rgba(255,255,255,0.68)';
+      ctx.beginPath();
+      ctx.moveTo(triX, botY - 6);
+      ctx.lineTo(triX - 6, botY + 5);
+      ctx.lineTo(triX + 6, botY + 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.font = `700 ${Math.round(r * 0.062)}px 'Space Mono', monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('INSERT • DIGITAL', triX + 14, botY);
+      ctx.restore();
+
+      // Crisp cartridge outer & inner bevels
+      traceCartridgeOutline(half, chamfer, rad, 0);
+      ctx.strokeStyle = 'rgba(255,255,255,0.54)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      traceCartridgeOutline(half, chamfer, rad, 6);
+      ctx.strokeStyle = rgba(mdAccent, 0.45);
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.restore();
+      return;
+    }
+
+    // ═══════════════════════════════════════════════════
+    // STYLE: FUTURISTIC NEON HUD DISC (counter-rotating rings)
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'disc-neon') {
+      const neonAcc = config.accentColor || '#00f5ff';
+      const neonSec = config.secondaryColor || '#ff6b00';
+
+      // Dark carbon disc body
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      const bodyGrad = ctx.createRadialGradient(0, 0, labelR * 0.8, 0, 0, r);
+      bodyGrad.addColorStop(0, '#0c1020');
+      bodyGrad.addColorStop(0.55, '#070912');
+      bodyGrad.addColorStop(1, '#04050a');
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+
+      // Outer luminous ring
+      ctx.save();
+      ctx.shadowColor = neonAcc;
+      ctx.shadowBlur = 22 + bass * 24;
+      ctx.beginPath();
+      ctx.arc(0, 0, r - 4, 0, Math.PI * 2);
+      ctx.strokeStyle = neonAcc;
+      ctx.lineWidth = 4.5 + bass * 3;
+      ctx.stroke();
+      ctx.restore();
+
+      // Clockwise rotating outer HUD tick ring
+      ctx.save();
+      ctx.rotate(rotation);
+      const tickR1 = r * 0.86;
+      const tickR2 = r * 0.93;
+      for (let i = 0; i < 48; i++) {
+        const a = (i / 48) * Math.PI * 2;
+        const major = i % 4 === 0;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * (major ? tickR1 - 10 : tickR1), Math.sin(a) * (major ? tickR1 - 10 : tickR1));
+        ctx.lineTo(Math.cos(a) * tickR2, Math.sin(a) * tickR2);
+        ctx.strokeStyle = major ? rgba(neonAcc, 0.92) : rgba(neonAcc, 0.34);
+        ctx.lineWidth = major ? 3.5 : 1.5;
+        ctx.stroke();
+      }
+      // 3 glowing primary energy arcs
+      for (let k = 0; k < 3; k++) {
+        const a0 = k * ((Math.PI * 2) / 3) + 0.15;
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.72, a0, a0 + 1.25);
+        ctx.strokeStyle = rgba(neonAcc, 0.72 + bass * 0.28);
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Counter-clockwise rotating inner HUD telemetry arcs (secondary color)
+      ctx.save();
+      ctx.rotate(-rotation * 1.45);
+      for (let k = 0; k < 4; k++) {
+        const a0 = k * (Math.PI / 2) + 0.25;
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.56, a0, a0 + 0.85);
+        ctx.strokeStyle = rgba(neonSec, 0.75 + mid * 0.25);
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.setLineDash([12, 16]);
+      ctx.arc(0, 0, r * 0.46, 0, Math.PI * 2);
+      ctx.strokeStyle = rgba(neonAcc, 0.48);
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Center cover artwork with bright neon bezel
+      const coverR = Math.max(labelR, r * 0.38);
+      ctx.beginPath();
+      ctx.arc(0, 0, coverR, 0, Math.PI * 2);
+      if (coverImg) {
+        ctx.save();
+        ctx.clip();
+        if (config.rotateCover) ctx.rotate(rotation);
+        drawCoverInCircle(coverR, coverR / Math.max(labelR, 1));
+        ctx.restore();
+      } else {
+        drawDefaultLabel(coverR, 'NEON');
+      }
+      ctx.save();
+      ctx.shadowColor = neonAcc;
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.arc(0, 0, coverR, 0, Math.PI * 2);
+      ctx.strokeStyle = neonAcc;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.restore();
+      return;
+    }
+
+    // ═══════════════════════════════════════════════════
+    // STYLE 4, 5 & GC: OPTICAL DISCS — CD HOLOGRAPHIQUE / PS1 NOIR / GAMECUBE MINI-DVD
+    // ═══════════════════════════════════════════════════
+    if (discStyle === 'cd' || discStyle === 'cd-ps1' || discStyle === 'cd-gc') {
+      const isPS1 = discStyle === 'cd-ps1';
+      const isGC  = discStyle === 'cd-gc';
+      const holeR = r * 0.145;
+      const innerClampR = isGC ? r * 0.34 : r * 0.31;
       const artOuterR = isPS1
         ? Math.max(innerClampR + 24, Math.min(r * 0.86, r * (0.48 + labelRatio * 0.45)))
-        : r * 0.93;
-      const artInnerR = isPS1 ? innerClampR * 1.04 : r * 0.35;
+        : isGC
+          ? r * 0.88
+          : r * 0.93;
+      const artInnerR = isPS1 ? innerClampR * 1.04 : isGC ? innerClampR * 1.08 : r * 0.35;
 
       // Clip to optical disc ring so real background shows through the center hole
       ctx.save();
@@ -605,13 +1464,18 @@ export function createRenderer(canvas) {
       ctx.arc(0, 0, holeR, 0, Math.PI * 2, true);
       ctx.clip('evenodd');
 
-      // Base surface (silver chrome for CD, glossy jet-black polycarbonate for PS1)
+      // Base surface (silver chrome for CD, jet-black for PS1, metallic indigo-violet for GameCube)
       const baseGrad = ctx.createRadialGradient(0, 0, innerClampR, 0, 0, r);
       if (isPS1) {
         baseGrad.addColorStop(0, '#14141d');
         baseGrad.addColorStop(0.45, '#0b0b12');
         baseGrad.addColorStop(0.82, '#13131c');
         baseGrad.addColorStop(1, '#07070c');
+      } else if (isGC) {
+        baseGrad.addColorStop(0, '#4f46e5');
+        baseGrad.addColorStop(0.42, '#6366f1');
+        baseGrad.addColorStop(0.78, '#3730a3');
+        baseGrad.addColorStop(1, '#1e1b4b');
       } else {
         baseGrad.addColorStop(0, '#c6cfdd');
         baseGrad.addColorStop(0.45, '#edf2fa');
@@ -620,6 +1484,19 @@ export function createRenderer(canvas) {
       }
       ctx.fillStyle = baseGrad;
       ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // GameCube metallic outer mirror ring
+      if (isGC) {
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.96, 0, Math.PI * 2);
+        ctx.arc(0, 0, artOuterR, 0, Math.PI * 2, true);
+        const gcRim = ctx.createLinearGradient(-r, -r, r, r);
+        gcRim.addColorStop(0, '#c7d2fe');
+        gcRim.addColorStop(0.5, '#6366f1');
+        gcRim.addColorStop(1, '#e0e7ff');
+        ctx.fillStyle = gcRim;
+        ctx.fill('evenodd');
+      }
 
       // Subtle concentric optical data tracks
       const trackCount = 26;
@@ -631,7 +1508,9 @@ export function createRenderer(canvas) {
         ctx.arc(0, 0, tr, 0, Math.PI * 2);
         ctx.strokeStyle = isPS1
           ? `rgba(140,170,255,${0.03 + mid * 0.08 * wave})`
-          : `rgba(255,255,255,${0.07 + mid * 0.10 * wave})`;
+          : isGC
+            ? `rgba(224,231,255,${0.08 + mid * 0.10 * wave})`
+            : `rgba(255,255,255,${0.07 + mid * 0.10 * wave})`;
         ctx.lineWidth = 0.8;
         ctx.stroke();
       }
@@ -644,25 +1523,25 @@ export function createRenderer(canvas) {
       ctx.arc(0, 0, artInnerR, 0, Math.PI * 2, true);
       ctx.clip('evenodd');
       if (coverImg) {
-        ctx.globalAlpha = isPS1 ? 0.86 : 0.76;
+        ctx.globalAlpha = isPS1 ? 0.86 : isGC ? 0.84 : 0.76;
         drawCoverInCircle(artOuterR, artOuterR / Math.max(labelR, 1));
         ctx.globalAlpha = 1;
       } else {
         const fallbackGrad = ctx.createRadialGradient(0, 0, artInnerR, 0, 0, artOuterR);
-        fallbackGrad.addColorStop(0, rgba(config.accentColor, isPS1 ? 0.35 : 0.42));
-        fallbackGrad.addColorStop(1, rgba(config.accentColor, isPS1 ? 0.1 : 0.16));
+        fallbackGrad.addColorStop(0, rgba(isGC ? '#818cf8' : config.accentColor, isPS1 ? 0.35 : 0.48));
+        fallbackGrad.addColorStop(1, rgba(isGC ? '#312e81' : config.accentColor, isPS1 ? 0.1 : 0.22));
         ctx.fillStyle = fallbackGrad;
         ctx.fillRect(-artOuterR, -artOuterR, artOuterR * 2, artOuterR * 2);
 
         ctx.save();
         if (config.rotateCover) ctx.rotate(-rotation);
-        ctx.fillStyle = isPS1 ? 'rgba(255,255,255,0.65)' : 'rgba(15,20,35,0.55)';
+        ctx.fillStyle = (isPS1 || isGC) ? 'rgba(255,255,255,0.82)' : 'rgba(15,20,35,0.55)';
         ctx.font = `800 ${Math.round(r * 0.085)}px 'Outfit', sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(isPS1 ? 'PLAYSTATION DISC' : 'COMPACT DISC', 0, -r * 0.56);
+        ctx.fillText(isPS1 ? 'PLAYSTATION DISC' : isGC ? 'GAMECUBE DISC' : 'COMPACT DISC', 0, -r * 0.56);
         ctx.font = `600 ${Math.round(r * 0.055)}px 'Space Mono', monospace`;
-        ctx.fillText('DIGITAL AUDIO • VGM', 0, r * 0.58);
+        ctx.fillText(isGC ? 'MINI OPTICAL • 1.5GB' : 'DIGITAL AUDIO • VGM', 0, r * 0.58);
         ctx.restore();
       }
 
@@ -858,26 +1737,247 @@ export function createRenderer(canvas) {
       ctx.fill();
       ctx.restore();
     } else {
-      // ── Classic Black Vinyl OR Colored/Marbled Vinyl ──
-      const isColored = discStyle === 'vinyl-colored';
+      // ── Vinyl variants: Black, Colored, Splatter, Split, Gold, Clear, Zoetrope, Holo, Galaxy ──
+      const isColored  = discStyle === 'vinyl-colored';
+      const isSplatter = discStyle === 'vinyl-splatter';
+      const isSplit    = discStyle === 'vinyl-split';
+      const isGold     = discStyle === 'vinyl-gold';
+      const isClear    = discStyle === 'vinyl-clear';
+      const isZoetrope = discStyle === 'vinyl-zoetrope';
+      const isHolo     = discStyle === 'vinyl-holo';
+      const isGalaxy   = discStyle === 'vinyl-galaxy';
+      const secColor   = config.secondaryColor || '#f472b6';
+
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
-      const discGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
-      if (isColored) {
-        const { r: cr, g: cg, b: cb } = hexToRgb(discAccent);
-        discGrad.addColorStop(0, `rgba(${Math.round(cr * 0.48)},${Math.round(cg * 0.48)},${Math.round(cb * 0.48)},0.96)`);
-        discGrad.addColorStop(0.32, `rgba(${Math.round(cr * 0.78)},${Math.round(cg * 0.78)},${Math.round(cb * 0.78)},0.88)`);
-        discGrad.addColorStop(0.72, `rgba(${Math.round(cr * 0.44)},${Math.round(cg * 0.44)},${Math.round(cb * 0.44)},0.93)`);
-        discGrad.addColorStop(1, `rgba(${Math.round(cr * 0.22)},${Math.round(cg * 0.22)},${Math.round(cb * 0.22)},0.98)`);
+
+      if (isZoetrope) {
+        // Hypnotic Optical-Illusion Zoetrope Collector Vinyl
+        ctx.fillStyle = '#0d0d16';
+        ctx.fill();
+        ctx.save();
+        ctx.clip();
+
+        // Outer ring: 16 alternating radial petals
+        const petals = 16;
+        for (let i = 0; i < petals; i++) {
+          const a0 = (i / petals) * Math.PI * 2;
+          const a1 = a0 + (Math.PI / petals) * 0.85;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, r * 0.98, a0, a1);
+          ctx.closePath();
+          ctx.fillStyle = i % 2 === 0 ? rgba(discAccent, 0.86) : rgba(secColor, 0.82);
+          ctx.fill();
+        }
+        // Mid staggered geometric chevron ring (optical counter-phase illusion!)
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+        ctx.fillStyle = '#0c0c14';
+        ctx.fill();
+
+        const chevrons = 12;
+        for (let i = 0; i < chevrons; i++) {
+          const a = (i / chevrons) * Math.PI * 2 + 0.14;
+          ctx.save();
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.moveTo(r * 0.44, 0);
+          ctx.lineTo(r * 0.69, -r * 0.085);
+          ctx.lineTo(r * 0.69, r * 0.085);
+          ctx.closePath();
+          ctx.fillStyle = i % 3 === 0 ? '#ffffff' : (i % 2 === 0 ? discAccent : secColor);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Crisp concentric optical divider rings
+        [0.95, 0.72, 0.43].forEach(f => {
+          ctx.beginPath();
+          ctx.arc(0, 0, r * f, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+        });
+        ctx.restore();
+      } else if (isHolo) {
+        // Luxury Pitch-Black Holographic Prismatic Vinyl
+        const hBase = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        hBase.addColorStop(0, '#141422');
+        hBase.addColorStop(0.5, '#090910');
+        hBase.addColorStop(1, '#05050a');
+        ctx.fillStyle = hBase;
+        ctx.fill();
+
+        ctx.save();
+        ctx.clip();
+        ctx.globalCompositeOperation = 'screen';
+        const holoHueBase = (rotation * 65) % 360;
+        for (let w = 0; w < 6; w++) {
+          const a0 = w * (Math.PI / 3);
+          const hue = (holoHueBase + w * 60) % 360;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, r * 1.05, a0, a0 + 0.62);
+          ctx.closePath();
+          const wg = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+          wg.addColorStop(0, 'rgba(255,255,255,0)');
+          wg.addColorStop(0.35, `hsla(${hue}, 95%, 64%, ${0.32 + mid * 0.22})`);
+          wg.addColorStop(0.75, `hsla(${(hue + 50) % 360}, 95%, 60%, ${0.28 + bass * 0.24})`);
+          wg.addColorStop(1, 'rgba(255,255,255,0.08)');
+          ctx.fillStyle = wg;
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (isGalaxy) {
+        // Deep Cosmic Nebula & Embedded Starfield Vinyl
+        const gBase = ctx.createRadialGradient(0, 0, labelR * 0.6, 0, 0, r);
+        gBase.addColorStop(0, '#18103a');
+        gBase.addColorStop(0.48, '#0c0824');
+        gBase.addColorStop(1, '#050412');
+        ctx.fillStyle = gBase;
+        ctx.fill();
+
+        ctx.save();
+        ctx.clip();
+        // Swirling nebula gas clouds
+        for (let n = 0; n < 5; n++) {
+          const a = (n / 5) * Math.PI * 2 + 0.4;
+          const nx = Math.cos(a) * r * 0.54;
+          const ny = Math.sin(a) * r * 0.54;
+          const neb = ctx.createRadialGradient(nx, ny, r * 0.04, nx, ny, r * 0.62);
+          neb.addColorStop(0, n % 2 === 0 ? rgba(discAccent, 0.46) : rgba(secColor, 0.42));
+          neb.addColorStop(0.6, n % 2 === 0 ? rgba(secColor, 0.14) : rgba(discAccent, 0.12));
+          neb.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = neb;
+          ctx.fillRect(-r, -r, r * 2, r * 2);
+        }
+        // 64 deterministic stars embedded inside the spinning resin
+        for (let i = 0; i < GALAXY_STARS.length; i++) {
+          const st = GALAXY_STARS[i];
+          const sx = Math.cos(st.angle) * r * st.rNorm;
+          const sy = Math.sin(st.angle) * r * st.rNorm;
+          ctx.beginPath();
+          ctx.arc(sx, sy, st.size, 0, Math.PI * 2);
+          ctx.fillStyle = st.tint === 'accent'
+            ? rgba(discAccent, st.bright)
+            : st.tint === 'secondary'
+              ? rgba(secColor, st.bright)
+              : `rgba(255,255,255,${st.bright})`;
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (isSplit) {
+        // Half-and-Half Collector Pressing (spins hypnotically!)
+        ctx.save();
+        ctx.clip();
+        const gLeft = ctx.createRadialGradient(0, 0, labelR * 0.5, 0, 0, r);
+        gLeft.addColorStop(0, rgba(discAccent, 0.95));
+        gLeft.addColorStop(0.75, rgba(discAccent, 0.82));
+        gLeft.addColorStop(1, rgba(discAccent, 0.55));
+        ctx.fillStyle = gLeft;
+        ctx.fillRect(-r, -r, r, r * 2);
+
+        const gRight = ctx.createRadialGradient(0, 0, labelR * 0.5, 0, 0, r);
+        gRight.addColorStop(0, rgba(secColor, 0.95));
+        gRight.addColorStop(0.75, rgba(secColor, 0.82));
+        gRight.addColorStop(1, rgba(secColor, 0.55));
+        ctx.fillStyle = gRight;
+        ctx.fillRect(0, -r, r, r * 2);
+
+        // Subtle dark depth vignette so grooves & shine pop across both halves
+        const depth = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        depth.addColorStop(0, 'rgba(0,0,0,0.18)');
+        depth.addColorStop(0.55, 'rgba(0,0,0,0.06)');
+        depth.addColorStop(1, 'rgba(0,0,0,0.34)');
+        ctx.fillStyle = depth;
+        ctx.fillRect(-r, -r, r * 2, r * 2);
+        ctx.restore();
+      } else if (isGold) {
+        // Brushed Metallic Gold Award Record
+        const goldGrad = ctx.createRadialGradient(0, 0, labelR * 0.7, 0, 0, r);
+        goldGrad.addColorStop(0, '#92400e');
+        goldGrad.addColorStop(0.25, '#f59e0b');
+        goldGrad.addColorStop(0.52, '#fef08a');
+        goldGrad.addColorStop(0.78, '#d97706');
+        goldGrad.addColorStop(1, '#713f12');
+        ctx.fillStyle = goldGrad;
+        ctx.fill();
+
+        // Anisotropic brushed metallic gold wedges
+        ctx.save();
+        ctx.clip();
+        for (let w = 0; w < 4; w++) {
+          const a = w * (Math.PI / 2) + 0.35;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, r * 1.05, a, a + 0.55);
+          ctx.closePath();
+          ctx.fillStyle = w % 2 === 0 ? 'rgba(255, 251, 210, 0.34)' : 'rgba(69, 26, 3, 0.28)';
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (isClear) {
+        // Crystal Clear Glass Vinyl (background & blob shine directly through!)
+        const clearGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        clearGrad.addColorStop(0, 'rgba(225, 242, 255, 0.20)');
+        clearGrad.addColorStop(0.45, rgba(discAccent, 0.14));
+        clearGrad.addColorStop(0.85, 'rgba(210, 235, 255, 0.18)');
+        clearGrad.addColorStop(1, 'rgba(255, 255, 255, 0.34)');
+        ctx.fillStyle = clearGrad;
+        ctx.fill();
+      } else if (isSplatter) {
+        // Collector Splatter Vinyl (dark/translucent base + radial splatter streaks!)
+        const spBase = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        spBase.addColorStop(0, '#1e1b2e');
+        spBase.addColorStop(0.55, '#141322');
+        spBase.addColorStop(1, '#0b0a14');
+        ctx.fillStyle = spBase;
+        ctx.fill();
+
+        ctx.save();
+        ctx.clip();
+        for (let i = 0; i < SPLATTER_MARKS.length; i++) {
+          const m = SPLATTER_MARKS[i];
+          const col = m.kind === 'white'
+            ? 'rgba(255,255,255,0.78)'
+            : m.kind === 'accent'
+              ? rgba(discAccent, 0.88)
+              : rgba(secColor, 0.86);
+          const dist = r * m.rNorm;
+          const len = r * m.lenNorm;
+          const wid = r * m.widthNorm;
+          ctx.save();
+          ctx.rotate(m.angle);
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.ellipse(dist, 0, len, wid, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // Droplet tip near outer edge
+          ctx.beginPath();
+          ctx.arc(dist + len * 0.95, wid * 0.4, wid * 0.72, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
       } else {
-        discGrad.addColorStop(0, '#1a1a1a');
-        discGrad.addColorStop(0.2, '#0f0f0f');
-        discGrad.addColorStop(0.5, '#111111');
-        discGrad.addColorStop(0.8, '#0d0d0d');
-        discGrad.addColorStop(1, '#0a0a0a');
+        const discGrad = ctx.createRadialGradient(0, 0, labelR, 0, 0, r);
+        if (isColored) {
+          const { r: cr, g: cg, b: cb } = hexToRgb(discAccent);
+          discGrad.addColorStop(0, `rgba(${Math.round(cr * 0.48)},${Math.round(cg * 0.48)},${Math.round(cb * 0.48)},0.96)`);
+          discGrad.addColorStop(0.32, `rgba(${Math.round(cr * 0.78)},${Math.round(cg * 0.78)},${Math.round(cb * 0.78)},0.88)`);
+          discGrad.addColorStop(0.72, `rgba(${Math.round(cr * 0.44)},${Math.round(cg * 0.44)},${Math.round(cb * 0.44)},0.93)`);
+          discGrad.addColorStop(1, `rgba(${Math.round(cr * 0.22)},${Math.round(cg * 0.22)},${Math.round(cb * 0.22)},0.98)`);
+        } else {
+          discGrad.addColorStop(0, '#1a1a1a');
+          discGrad.addColorStop(0.2, '#0f0f0f');
+          discGrad.addColorStop(0.5, '#111111');
+          discGrad.addColorStop(0.8, '#0d0d0d');
+          discGrad.addColorStop(1, '#0a0a0a');
+        }
+        ctx.fillStyle = discGrad;
+        ctx.fill();
       }
-      ctx.fillStyle = discGrad;
-      ctx.fill();
 
       // Marbled swirl veins for colored vinyl (spins with the disc)
       if (isColored) {
@@ -896,12 +1996,18 @@ export function createRenderer(canvas) {
           ctx.fillRect(-r, -r, r * 2, r * 2);
         }
         ctx.restore();
+      }
 
-        // Crisp translucent rim highlight
+      // Crisp outer bevel highlight for collector/clear/gold pressings
+      if (isColored || isSplatter || isSplit || isGold || isClear) {
         ctx.beginPath();
-        ctx.arc(0, 0, r - 1, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-        ctx.lineWidth = 2;
+        ctx.arc(0, 0, r - 1.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isClear
+          ? 'rgba(255,255,255,0.58)'
+          : isGold
+            ? 'rgba(254,240,138,0.68)'
+            : 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = isClear ? 3 : 2;
         ctx.stroke();
       }
 
@@ -910,14 +2016,20 @@ export function createRenderer(canvas) {
         const t = i / GROOVE_COUNT;
         const gr = labelR + (r - labelR - 8) * t;
         const wave = Math.sin(t * 15 + rotation * 2.5) * 0.5 + 0.5;
-        const intensity = isColored
-          ? 0.05 + mid * 0.14 * wave
-          : 0.025 + mid * 0.12 * wave;
+        const intensity = isClear
+          ? 0.09 + mid * 0.16 * wave
+          : isGold
+            ? 0.10 + mid * 0.15 * wave
+            : (isColored || isSplatter || isSplit)
+              ? 0.055 + mid * 0.14 * wave
+              : 0.025 + mid * 0.12 * wave;
 
         ctx.beginPath();
         ctx.arc(0, 0, gr, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(255,255,255,${intensity})`;
-        ctx.lineWidth = isColored ? 0.75 : 0.65;
+        ctx.strokeStyle = isGold
+          ? (i % 2 === 0 ? `rgba(90, 42, 4, ${intensity * 0.9})` : `rgba(255, 250, 210, ${intensity})`)
+          : `rgba(255,255,255,${intensity})`;
+        ctx.lineWidth = (isColored || isClear || isGold) ? 0.8 : 0.65;
         ctx.stroke();
       }
 
@@ -1004,10 +2116,12 @@ export function createRenderer(canvas) {
     const burstDrag = Math.pow(0.97, frameScale);
 
     particles.forEach(p => {
-      // Physics (framerate-independent)
-      p.x += (p.vx + Math.sin(time * 0.8 + p.phase) * 0.3) * frameScale;
-      p.y += (p.vy - energy * 2) * frameScale;
-      p.phase += 0.01 * frameScale;
+      // Physics (framerate-independent; frozen in thumbnail mode)
+      if (!inThumbRender) {
+        p.x += (p.vx + Math.sin(time * 0.8 + p.phase) * 0.3) * frameScale;
+        p.y += (p.vy - energy * 2) * frameScale;
+        p.phase += 0.01 * frameScale;
+      }
 
       const sizeBoost = 1 + bass * 3;
       const opBoost = Math.min(1, p.opacity + energy * 0.3);
@@ -1028,13 +2142,14 @@ export function createRenderer(canvas) {
       }
 
       // Respawn
-      if (p.y < -20 || p.x < -20 || p.x > W + 20) {
+      if (!inThumbRender && (p.y < -20 || p.x < -20 || p.x > W + 20)) {
         Object.assign(p, spawnParticle());
         p.y = H + 20;
       }
     });
 
-    // Burst particles (short-lived, from beat)
+    // Burst particles (short-lived, from beat — omitted in static thumbnail mode)
+    if (inThumbRender) return;
     ctx.save();
     burstParticles = burstParticles.filter(p => {
       p.x  += p.vx * frameScale;
@@ -1081,8 +2196,87 @@ export function createRenderer(canvas) {
     else if (style === 'split')      drawCardSplit(font, fontColor, introSlide);
     else if (style === 'cinematic')  drawCardCinematic(font, fontColor, introSlide);
     else if (style === 'polaroid')   drawCardPolaroid(font, fontColor, introSlide);
+    else if (style === 'player')     drawCardPlayer(font, fontColor, introSlide);
+    else if (style === 'retro-hud')  drawCardRetroHud(font, fontColor, introSlide);
+    else if (style === 'pill')         drawCardPill(font, fontColor, introSlide);
+    else if (style === 'editorial')    drawCardEditorial(font, fontColor, introSlide);
+    else if (style === 'cassette')     drawCardCassette(font, fontColor, introSlide);
+    else if (style === 'dialogue')     drawCardDialogue(font, fontColor, introSlide);
+    else if (style === 'comic')        drawCardComic(font, fontColor, introSlide);
+    else if (style === 'vhs')            drawCardVhs(font, fontColor, introSlide);
+    else if (style === 'vinyl-sleeve')   drawCardVinylSleeve(font, fontColor, introSlide);
+    else if (style === 'win95')          drawCardWin95(font, fontColor, introSlide);
+    else if (style === 'boss-bar')       drawCardBossBar(font, fontColor, introSlide);
+    else if (style === 'ticket')         drawCardTicket(font, fontColor, introSlide);
+    else if (style === 'gameboy-screen') drawCardGameboyScreen(font, fontColor, introSlide);
+    else if (style === 'manga')          drawCardManga(font, fontColor, introSlide);
+    else if (style === 'cyber-terminal') drawCardCyberTerminal(font, fontColor, introSlide);
+    else                                 drawCardFullWidth(font, fontColor, introSlide);
 
     ctx.restore();
+  }
+
+  // ── Readability helpers for info cards ──
+  function getCardTextScale() {
+    return Math.max(0.8, Math.min(1.4, Number(config.cardTextScale) || 1.0));
+  }
+
+  // Lifts dark accent colors so game/composer labels stay bright & legible on dark cards
+  function ensureReadableAccent(hex) {
+    const { r, g, b } = hexToRgb(hex);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (lum >= 0.58) return `rgb(${r},${g},${b})`;
+    const lift = Math.min(0.68, (0.64 - lum) * 1.25);
+    const nr = Math.round(r + (255 - r) * lift);
+    const ng = Math.round(g + (255 - g) * lift);
+    const nb = Math.round(b + (255 - b) * lift);
+    return `rgb(${nr},${ng},${nb})`;
+  }
+
+  function contrastInkFor(hex) {
+    const { r, g, b } = hexToRgb(hex);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return lum > 0.58 ? '#0a0a14' : '#ffffff';
+  }
+
+  function fmtCardSec(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  // Draws a crisp accented tag pill for Game Name (+ optional year) and returns its height
+  function drawGameTagPill(text, x, y, maxW, accentHex, fontSize = 20, solid = false) {
+    const label = String(text || '').trim();
+    if (!label) return 0;
+    const readable = ensureReadableAccent(accentHex);
+    ctx.save();
+    ctx.font = `800 ${fontSize}px 'Space Mono', monospace`;
+    const padX = Math.round(fontSize * 0.65);
+    const padY = Math.round(fontSize * 0.28);
+    const textW = ctx.measureText(label).width;
+    const w = Math.min(maxW, textW + padX * 2);
+    const h = fontSize + padY * 2;
+    const rad = Math.round(h * 0.36);
+
+    roundRect(ctx, x, y, w, h, rad);
+    if (solid) {
+      ctx.fillStyle = accentHex;
+      ctx.fill();
+      ctx.fillStyle = contrastInkFor(accentHex);
+    } else {
+      ctx.fillStyle = rgba(accentHex, 0.22);
+      ctx.fill();
+      ctx.strokeStyle = rgba(accentHex, 0.62);
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = readable;
+    }
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + padX, y + h / 2 + 1, w - padX * 2);
+    ctx.restore();
+    return h;
   }
 
   // ── Helper: draw gameplay video (HTMLVideoElement or offline RGBA Canvas) inside a given rect ──
@@ -1148,6 +2342,7 @@ export function createRenderer(canvas) {
   // STYLE 1: FULL-WIDTH BOTTOM
   // ═══════════════════════════════════════
   function drawCardFullWidth(font, fontColor, introSlide) {
+    const ts = getCardTextScale();
     const cardH = config.cardHeight || CARD_H;
     const cardY = H - cardH;
     const slideY = cardY + (1 - introSlide) * cardH;
@@ -1163,9 +2358,19 @@ export function createRenderer(canvas) {
     ctx.fillStyle = cardBg;
     ctx.fillRect(0, slideY, W, cardH);
 
+    // Subtle readability depth gradient so text pops cleanly on bright or flat card colors
+    const bgRgb = hexToRgb(cardBg);
+    const bgLum = (0.299 * bgRgb.r + 0.587 * bgRgb.g + 0.114 * bgRgb.b) / 255;
+    const inkColor = (fontColor === '#ffffff' && bgLum > 0.72) ? '#0a0a14' : fontColor;
+    const depthGrad = ctx.createLinearGradient(0, slideY, 0, slideY + cardH);
+    depthGrad.addColorStop(0, 'rgba(0,0,0,0.06)');
+    depthGrad.addColorStop(1, 'rgba(0,0,0,0.24)');
+    ctx.fillStyle = depthGrad;
+    ctx.fillRect(0, slideY, W, cardH);
+
     // Noise
     ctx.save();
-    ctx.globalAlpha = 0.05;
+    ctx.globalAlpha = 0.04;
     for (let i = 0; i < 150; i++) {
       ctx.fillStyle = Math.random() > 0.5 ? '#fff' : '#000';
       ctx.fillRect(Math.random() * W, slideY + Math.random() * cardH, 2, 2);
@@ -1187,125 +2392,167 @@ export function createRenderer(canvas) {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
 
-    let textY = slideY + 35;
+    let textY = slideY + 30;
+    const textShadow = bgLum > 0.72 ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.52)';
 
-    ctx.fillStyle = fontColor;
-    ctx.font = `900 48px ${font}`;
-    ctx.shadowColor = 'rgba(0,0,0,0.3)'; ctx.shadowBlur = 4;
-    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, 56) + 12;
-    ctx.shadowBlur = 0;
+    ctx.save();
+    ctx.shadowColor = textShadow;
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 2;
 
-    ctx.fillStyle = rgba(fontColor, 0.9);
-    ctx.font = `700 32px ${font}`;
-    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, 38) + 12;
+    const titleSz = Math.round(48 * ts);
+    ctx.fillStyle = inkColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.15)) + 10;
 
-    ctx.fillStyle = rgba(fontColor, 0.75);
-    ctx.font = `700 28px ${font}`;
-    textY = wrapText(ctx, config.gameName, textX, textY, textMaxW, 34) + 8;
+    const artistSz = Math.round(33 * ts);
+    ctx.fillStyle = rgba(inkColor, 0.94);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 10;
+
+    const gameSz = Math.round(29 * ts);
+    ctx.fillStyle = rgba(inkColor, 0.92);
+    ctx.font = `800 ${gameSz}px ${font}`;
+    textY = wrapText(ctx, config.gameName, textX, textY, textMaxW, Math.round(gameSz * 1.18)) + 6;
 
     if (config.gameStudio) {
-      ctx.fillStyle = rgba(fontColor, 0.6);
-      ctx.font = `600 22px ${font}`;
-      textY = wrapText(ctx, config.gameStudio, textX, textY, textMaxW, 28) + 8;
+      const studioSz = Math.round(22 * ts);
+      ctx.fillStyle = rgba(inkColor, 0.78);
+      ctx.font = `600 ${studioSz}px ${font}`;
+      textY = wrapText(ctx, config.gameStudio, textX, textY, textMaxW, Math.round(studioSz * 1.24)) + 6;
     }
 
     if (config.gameYear) {
-      ctx.fillStyle = rgba(fontColor, 0.7);
-      ctx.font = `800 36px ${font}`;
+      const yearSz = Math.round(36 * ts);
+      ctx.fillStyle = rgba(inkColor, 0.88);
+      ctx.font = `800 ${yearSz}px ${font}`;
       ctx.textAlign = 'right';
-      ctx.fillText(config.gameYear, W - 40, textY, textMaxW);
+      ctx.fillText(config.gameYear, W - 40, Math.min(textY, slideY + cardH - yearSz - 16), textMaxW);
     }
+    ctx.restore();
   }
 
   // ═══════════════════════════════════════
-  // STYLE 2: GLASSMORPHISM FLOATING
+  // STYLE 2: GLASSMORPHISM FLOATING (high-contrast smoked glass)
   // ═══════════════════════════════════════
   function drawCardGlass(font, fontColor, introSlide) {
-    const cardW = 750;
-    const cardH = config.cardHeight || 240;
+    const ts = getCardTextScale();
+    const cardW = 860;
+    const cardH = config.cardHeight || 260;
     const cardX = CX - cardW / 2;
     const cardY = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 80;
-    const r = 22;
+    const r = 24;
+    const accent = config.accentColor || '#a78bfa';
 
-    // Glass background
+    // Smoked dark frosted glass background (readable over ANY bright/busy video)
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = 34;
+    ctx.shadowOffsetY = 12;
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+    const glassGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+    glassGrad.addColorStop(0, 'rgba(18, 20, 38, 0.82)');
+    glassGrad.addColorStop(1, 'rgba(8, 10, 22, 0.88)');
+    ctx.fillStyle = glassGrad;
     ctx.fill();
+    ctx.restore();
 
-    // Accent top border
+    // Subtle upper glass sheen + accent top highlight
     ctx.save();
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
     ctx.clip();
+    const sheen = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH * 0.45);
+    sheen.addColorStop(0, 'rgba(255, 255, 255, 0.11)');
+    sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(cardX, cardY, cardW, cardH * 0.45);
+
     const borderGrad = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY);
     borderGrad.addColorStop(0, 'transparent');
-    borderGrad.addColorStop(0.3, rgba(config.accentColor, 0.4));
-    borderGrad.addColorStop(0.7, rgba(config.cardBgColor || config.accentColor, 0.3));
+    borderGrad.addColorStop(0.25, rgba(accent, 0.75));
+    borderGrad.addColorStop(0.75, rgba(config.secondaryColor || accent, 0.55));
     borderGrad.addColorStop(1, 'transparent');
     ctx.fillStyle = borderGrad;
-    ctx.fillRect(cardX, cardY, cardW, 2);
+    ctx.fillRect(cardX, cardY, cardW, 3);
     ctx.restore();
 
-    // Border stroke
+    // Crisp outer glass border
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.5;
     ctx.stroke();
 
     // Gameplay on left
-    const gpMargin = 20;
-    const gpW = config.gameplayW || 180;
+    const gpMargin = 22;
+    const gpW = config.gameplayW || 200;
     const gpH = config.gameplayH || (cardH - gpMargin * 2);
     const gpX = cardX + gpMargin;
     const gpY = cardY + gpMargin;
-    const hasGP = drawGameplayInRect(gpX, gpY, gpW, gpH, 12);
+    const hasGP = drawGameplayInRect(gpX, gpY, gpW, gpH, 14);
 
     // Text
-    const textX = hasGP ? gpX + gpW + 20 : cardX + 30;
-    const textMaxW = cardX + cardW - textX - 30;
+    const textX = hasGP ? gpX + gpW + 24 : cardX + 32;
+    const textMaxW = cardX + cardW - textX - 28;
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
 
-    let textY = cardY + 25;
+    let textY = cardY + 24;
 
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.65)';
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 2;
+
+    const titleSz = Math.round(38 * ts);
     ctx.fillStyle = fontColor;
-    ctx.font = `bold 34px ${font}`;
-    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, 40) + 8;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.16)) + 8;
 
-    ctx.fillStyle = rgba(fontColor, 0.7);
-    ctx.font = `500 24px ${font}`;
-    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, 30) + 10;
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `600 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 12;
+    ctx.restore();
 
     // Divider
     const divGrad = ctx.createLinearGradient(textX, 0, textX + textMaxW, 0);
-    divGrad.addColorStop(0, rgba(fontColor, 0.1));
+    divGrad.addColorStop(0, rgba(accent, 0.55));
     divGrad.addColorStop(1, 'transparent');
     ctx.fillStyle = divGrad;
-    ctx.fillRect(textX, textY, textMaxW, 1);
+    ctx.fillRect(textX, textY, textMaxW, 1.5);
     textY += 12;
 
-    ctx.fillStyle = rgba(fontColor, 0.4);
-    ctx.font = `400 16px 'Space Mono', monospace`;
-    textY = wrapText(ctx, (config.gameName || '').toUpperCase(), textX, textY, textMaxW, 22) + 6;
+    // Game Name badge + Year/Studio
+    const gameLabel = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    const tagH = drawGameTagPill(gameLabel, textX, textY, textMaxW, accent, Math.round(20 * ts), false);
+    textY += tagH + 6;
 
     if (config.gameStudio) {
-      ctx.fillStyle = rgba(fontColor, 0.3);
-      ctx.font = `400 14px 'Space Mono', monospace`;
-      textY = wrapText(ctx, config.gameStudio, textX, textY, textMaxW, 20) + 4;
-    }
-
-    if (config.gameYear) {
-      ctx.fillStyle = rgba(fontColor, 0.25);
-      ctx.font = `400 14px 'Space Mono', monospace`;
-      wrapText(ctx, config.gameYear, textX, textY, textMaxW, 20);
+      const studioSz = Math.round(18 * ts);
+      ctx.fillStyle = rgba(fontColor, 0.78);
+      ctx.font = `600 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio, textX, textY, textMaxW, Math.round(studioSz * 1.25));
     }
   }
 
   // ═══════════════════════════════════════
-  // STYLE 3: MINIMAL — text only, no panel
+  // STYLE 3: MINIMAL — text only, crisp contrast
   // ═══════════════════════════════════════
   function drawCardMinimal(font, fontColor, introSlide) {
-    const baseY = H * (config.cardPositionY ?? 0.82) + (1 - introSlide) * 60;
+    const ts = getCardTextScale();
+    const baseY = H * (config.cardPositionY ?? 0.80) + (1 - introSlide) * 60;
+    const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Subtle soft radial dark backdrop behind minimal text so it stays readable over bright videos
+    ctx.save();
+    const scrim = ctx.createRadialGradient(CX, baseY + 95, 40, CX, baseY + 95, 520);
+    scrim.addColorStop(0, 'rgba(4, 4, 12, 0.52)');
+    scrim.addColorStop(1, 'rgba(4, 4, 12, 0)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, baseY - 60, W, 360);
+    ctx.restore();
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
@@ -1313,68 +2560,76 @@ export function createRenderer(canvas) {
     let textY = baseY;
 
     // Title
+    const titleSz = Math.round(54 * ts);
     ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.85)';
-    ctx.shadowBlur = 18;
+    ctx.shadowColor = 'rgba(0,0,0,0.92)';
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetY = 4;
     ctx.fillStyle = fontColor;
-    ctx.font = `900 54px ${font}`;
-    textY = wrapText(ctx, config.trackTitle, CX, textY, W - 80, 62);
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, CX, textY, W - 80, Math.round(titleSz * 1.15));
     ctx.restore();
     textY += 8;
 
-    // Artist
+    // Artist (crisp & prominent)
+    const artistSz = Math.round(33 * ts);
     ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.7)';
-    ctx.shadowBlur = 12;
-    ctx.fillStyle = rgba(fontColor, 0.75);
-    ctx.font = `600 30px ${font}`;
-    textY = wrapText(ctx, config.artist, CX, textY, W - 80, 36);
+    ctx.shadowColor = 'rgba(0,0,0,0.9)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, CX, textY, W - 80, Math.round(artistSz * 1.18));
     ctx.restore();
     textY += 16;
 
     // Accent separator line
-    const lineW = 120;
+    const lineW = 140;
     const lineGrad = ctx.createLinearGradient(CX - lineW, textY, CX + lineW, textY);
     lineGrad.addColorStop(0, 'transparent');
-    lineGrad.addColorStop(0.5, rgba(config.accentColor, 0.8));
+    lineGrad.addColorStop(0.5, readableAccent);
     lineGrad.addColorStop(1, 'transparent');
     ctx.fillStyle = lineGrad;
-    ctx.fillRect(CX - lineW, textY, lineW * 2, 2);
-    textY += 14;
+    ctx.fillRect(CX - lineW, textY, lineW * 2, 2.5);
+    textY += 16;
 
-    // Game name + year
+    // Game name + year (high-contrast readable accent + strong shadow)
+    const gameSz = Math.round(25 * ts);
     ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.7)';
-    ctx.shadowBlur = 10;
-    ctx.fillStyle = rgba(config.accentColor, 0.9);
-    ctx.font = `700 22px 'Space Mono', monospace`;
-    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join('  ·  ');
-    wrapText(ctx, gameStr, CX, textY, W - 80, 28);
+    ctx.shadowColor = 'rgba(0,0,0,0.92)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = readableAccent;
+    ctx.font = `800 ${gameSz}px 'Space Mono', monospace`;
+    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join('  ·  ').toUpperCase();
+    wrapText(ctx, gameStr, CX, textY, W - 80, Math.round(gameSz * 1.24));
     ctx.restore();
   }
 
   // ═══════════════════════════════════════
-  // STYLE 6: NEON — floating with glow border
+  // STYLE 4: NEON — floating with glow border
   // ═══════════════════════════════════════
   function drawCardNeon(font, fontColor, introSlide) {
-    const cardW = 720;
-    const cardH = config.cardHeight || 210;
+    const ts = getCardTextScale();
+    const cardW = 840;
+    const cardH = config.cardHeight || 250;
     const cardX = CX - cardW / 2;
-    const cardY = H * (config.cardPositionY ?? 0.70) + (1 - introSlide) * 80;
-    const r = 16;
+    const cardY = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 80;
+    const r = 18;
     const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
 
     // Dark background
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
-    ctx.fillStyle = 'rgba(4, 4, 14, 0.88)';
+    ctx.fillStyle = 'rgba(4, 4, 16, 0.92)';
     ctx.fill();
 
     // Multi-layer neon glow border
     [
-      { width: 12, alpha: 0.06 },
-      { width:  6, alpha: 0.12 },
-      { width:  2, alpha: 0.5  },
-      { width:  1, alpha: 0.9  },
+      { width: 12, alpha: 0.08 },
+      { width:  6, alpha: 0.16 },
+      { width:  2.5, alpha: 0.55 },
+      { width:  1.2, alpha: 0.95 },
     ].forEach(({ width, alpha }) => {
       roundRect(ctx, cardX, cardY, cardW, cardH, r);
       ctx.strokeStyle = rgba(accent, alpha);
@@ -1383,8 +2638,8 @@ export function createRenderer(canvas) {
     });
 
     // Corner accent marks
-    const mk = 18, mkT = 2;
-    ctx.fillStyle = accent;
+    const mk = 20, mkT = 3;
+    ctx.fillStyle = readableAccent;
     [
       [cardX, cardY], [cardX + cardW - mk, cardY],
       [cardX, cardY + cardH - mkT], [cardX + cardW - mk, cardY + cardH - mkT],
@@ -1396,58 +2651,64 @@ export function createRenderer(canvas) {
 
     // Gameplay
     const gpMargin = 20;
-    const gpW = config.gameplayW || 170;
+    const gpW = config.gameplayW || 190;
     const gpH = cardH - gpMargin * 2;
     const hasGP = drawGameplayInRect(cardX + gpMargin, cardY + gpMargin, gpW, gpH, 10);
 
-    const textX = hasGP ? cardX + gpMargin + gpW + 20 : cardX + 28;
-    const textMaxW = cardX + cardW - textX - 24;
+    const textX = hasGP ? cardX + gpMargin + gpW + 22 : cardX + 30;
+    const textMaxW = cardX + cardW - textX - 28;
 
     // Accent label
-    ctx.fillStyle = rgba(accent, 0.7);
-    ctx.font = `600 11px 'Space Mono', monospace`;
+    ctx.fillStyle = readableAccent;
+    ctx.font = `700 ${Math.round(14 * ts)}px 'Space Mono', monospace`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillText('NOW PLAYING', textX, cardY + 18, textMaxW);
 
-    let textY = cardY + 38;
+    let textY = cardY + 18 + Math.round(22 * ts);
 
     // Title with glow
+    const titleSz = Math.round(38 * ts);
     ctx.save();
     ctx.shadowColor = accent;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 12;
     ctx.fillStyle = fontColor;
-    ctx.font = `800 36px ${font}`;
-    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, 42) + 8;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.15)) + 6;
     ctx.restore();
 
-    ctx.fillStyle = rgba(fontColor, 0.65);
-    ctx.font = `500 22px ${font}`;
-    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, 28) + 10;
+    // Composer (bright & legible)
+    const artistSz = Math.round(27 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.90);
+    ctx.font = `600 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 10;
 
     // Neon divider
-    const divGrad = ctx.createLinearGradient(textX, 0, textX + 200, 0);
-    divGrad.addColorStop(0, rgba(accent, 0.6));
+    const divGrad = ctx.createLinearGradient(textX, 0, textX + 260, 0);
+    divGrad.addColorStop(0, readableAccent);
     divGrad.addColorStop(1, 'transparent');
     ctx.fillStyle = divGrad;
-    ctx.fillRect(textX, textY, 200, 1);
+    ctx.fillRect(textX, textY, 260, 1.5);
     textY += 10;
 
-    ctx.fillStyle = rgba(accent, 0.55);
-    ctx.font = `500 14px 'Space Mono', monospace`;
-    textY = wrapText(ctx, (config.gameName || '').toUpperCase(), textX, textY, textMaxW, 20) + 6;
+    // Game name (large, crisp readable accent)
+    const gameSz = Math.round(22 * ts);
+    ctx.fillStyle = readableAccent;
+    ctx.font = `800 ${gameSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, (config.gameName || '').toUpperCase(), textX, textY, textMaxW - 90, Math.round(gameSz * 1.2)) + 4;
 
     if (config.gameStudio) {
-      ctx.fillStyle = rgba(fontColor, 0.3);
-      ctx.font = `400 12px 'Space Mono', monospace`;
-      textY = wrapText(ctx, config.gameStudio, textX, textY, textMaxW, 18);
+      const studioSz = Math.round(17 * ts);
+      ctx.fillStyle = rgba(fontColor, 0.72);
+      ctx.font = `600 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio, textX, textY, textMaxW - 90, Math.round(studioSz * 1.2));
     }
 
     if (config.gameYear) {
-      ctx.fillStyle = rgba(accent, 0.4);
-      ctx.font = `700 28px ${font}`;
+      ctx.fillStyle = readableAccent;
+      ctx.font = `800 ${Math.round(28 * ts)}px ${font}`;
       ctx.textAlign = 'right';
-      ctx.fillText(config.gameYear, cardX + cardW - 24, cardY + cardH - 44, 120);
+      ctx.fillText(config.gameYear, cardX + cardW - 24, cardY + cardH - Math.round(44 * ts), 130);
     }
   }
 
@@ -1455,27 +2716,29 @@ export function createRenderer(canvas) {
   // STYLE 5: SPLIT — left text / right album art or gameplay
   // ═══════════════════════════════════════
   function drawCardSplit(font, fontColor, introSlide) {
-    const cardW  = 860;
-    const cardH  = config.cardHeight || 230;
+    const ts = getCardTextScale();
+    const cardW  = 900;
+    const cardH  = config.cardHeight || 255;
     const cardX  = CX - cardW / 2 + (1 - introSlide) * -80;
-    const cardY  = H * (config.cardPositionY ?? 0.70);
-    const r      = 18;
+    const cardY  = H * (config.cardPositionY ?? 0.69);
+    const r      = 20;
     const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
 
     // Card background
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
-    ctx.fillStyle = 'rgba(8,8,20,0.90)';
+    ctx.fillStyle = 'rgba(8, 8, 22, 0.92)';
     ctx.fill();
 
     // Accent border
     roundRect(ctx, cardX, cardY, cardW, cardH, r);
-    ctx.strokeStyle = rgba(accent, 0.35);
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = rgba(accent, 0.45);
+    ctx.lineWidth = 2;
     ctx.stroke();
 
     // Vertical divider
     const divX = cardX + cardW * 0.62;
-    ctx.fillStyle = rgba(accent, 0.18);
+    ctx.fillStyle = rgba(accent, 0.28);
     ctx.fillRect(divX, cardY + 20, 1.5, cardH - 40);
 
     // ── Left: text content ──
@@ -1486,64 +2749,71 @@ export function createRenderer(canvas) {
     ctx.textAlign    = 'left';
     ctx.textBaseline = 'top';
 
-    // Label pill
-    ctx.save();
-    const pillW = 90; const pillH = 18;
-    roundRect(ctx, textX, textY, pillW, pillH, 5);
-    ctx.fillStyle = rgba(accent, 0.22);
-    ctx.fill();
-    ctx.fillStyle = rgba(accent, 0.9);
-    ctx.font      = `600 10px 'Space Mono', monospace`;
-    ctx.textAlign = 'center';
-    ctx.fillText('NOW PLAYING', textX + pillW / 2, textY + 4);
-    ctx.restore();
-    textY += 28;
+    // Game pill at top (immediately anchors which game it is!)
+    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    if (gameStr) {
+      const tagH = drawGameTagPill(gameStr, textX, textY, textMaxW, accent, Math.round(19 * ts), false);
+      textY += tagH + 12;
+    }
 
     // Track title
+    const titleSz = Math.round(37 * ts);
     ctx.save();
     ctx.shadowColor = accent;
     ctx.shadowBlur  = 8;
     ctx.fillStyle   = fontColor;
-    ctx.font        = `800 34px ${font}`;
+    ctx.font        = `900 ${titleSz}px ${font}`;
     ctx.textAlign   = 'left';
-    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, 40) + 6;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.15)) + 6;
     ctx.restore();
 
-    // Artist
-    ctx.fillStyle = rgba(fontColor, 0.70);
-    ctx.font      = `500 20px ${font}`;
+    // Artist (bright & clear)
+    const artistSz = Math.round(26 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.90);
+    ctx.font      = `600 ${artistSz}px ${font}`;
     ctx.textAlign = 'left';
-    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, 26) + 10;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 6;
 
-    // Game info row
-    ctx.fillStyle = rgba(accent, 0.75);
-    ctx.font      = `600 13px 'Space Mono', monospace`;
-    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join('  ·  ');
-    wrapText(ctx, gameStr.toUpperCase(), textX, textY, textMaxW, 18);
+    if (config.gameStudio) {
+      const studioSz = Math.round(17 * ts);
+      ctx.fillStyle = readableAccent;
+      ctx.font      = `600 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio, textX, textY, textMaxW, Math.round(studioSz * 1.2));
+    }
 
-    // ── Right: gameplay thumbnail or accent block ──
+    // ── Right: gameplay thumbnail or cover / accent block ──
     const thumbX = divX + 18;
     const thumbW = cardX + cardW - thumbX - 18;
-    const thumbH = cardH - 40;
-    const thumbY = cardY + 20;
+    const thumbH = cardH - 36;
+    const thumbY = cardY + 18;
     const thumbR = 12;
 
     const didDraw = drawGameplayInRect(thumbX, thumbY, thumbW, thumbH, thumbR);
     if (!didDraw) {
-      // Fallback: accent gradient block
-      roundRect(ctx, thumbX, thumbY, thumbW, thumbH, thumbR);
-      const grad = ctx.createLinearGradient(thumbX, thumbY, thumbX + thumbW, thumbY + thumbH);
-      grad.addColorStop(0, rgba(accent, 0.30));
-      grad.addColorStop(1, rgba(accent, 0.05));
-      ctx.fillStyle = grad;
-      ctx.fill();
+      if (coverImg || gameImg) {
+        ctx.save();
+        roundRect(ctx, thumbX, thumbY, thumbW, thumbH, thumbR);
+        ctx.clip();
+        drawImageCover(ctx, gameImg || coverImg, thumbX, thumbY, thumbW, thumbH);
+        ctx.restore();
+        roundRect(ctx, thumbX, thumbY, thumbW, thumbH, thumbR);
+        ctx.strokeStyle = rgba(accent, 0.45);
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      } else {
+        roundRect(ctx, thumbX, thumbY, thumbW, thumbH, thumbR);
+        const grad = ctx.createLinearGradient(thumbX, thumbY, thumbX + thumbW, thumbY + thumbH);
+        grad.addColorStop(0, rgba(accent, 0.34));
+        grad.addColorStop(1, rgba(accent, 0.08));
+        ctx.fillStyle = grad;
+        ctx.fill();
 
-      // Centered game name short
-      ctx.fillStyle = rgba(fontColor, 0.35);
-      ctx.font      = `700 16px ${font}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(config.gameName || '', thumbX + thumbW / 2, thumbY + thumbH / 2);
+        ctx.fillStyle = rgba(fontColor, 0.78);
+        ctx.font      = `700 ${Math.round(20 * ts)}px ${font}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(config.gameName || '', thumbX + thumbW / 2, thumbY + thumbH / 2, thumbW - 20);
+      }
     }
   }
 
@@ -1551,84 +2821,83 @@ export function createRenderer(canvas) {
   // STYLE 6: CINEMATIC — full-width banner with letterbox bars
   // ═══════════════════════════════════════
   function drawCardCinematic(font, fontColor, introSlide) {
-    const barH   = config.cardHeight || 200;
-    const barY   = H * (config.cardPositionY ?? 0.74) + (1 - introSlide) * 60;
+    const ts     = getCardTextScale();
+    const barH   = config.cardHeight || 235;
+    const barY   = H * (config.cardPositionY ?? 0.73) + (1 - introSlide) * 60;
     const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
 
     // Letterbox bars
     const topBarH = 4;
-    ctx.fillStyle = rgba(accent, 0.6);
+    ctx.fillStyle = rgba(accent, 0.8);
     ctx.fillRect(0, barY - topBarH, W, topBarH);
     ctx.fillRect(0, barY + barH, W, topBarH);
 
     // Dark cinematic strip
     const grad = ctx.createLinearGradient(0, barY, 0, barY + barH);
-    grad.addColorStop(0,   'rgba(0,0,0,0.92)');
-    grad.addColorStop(0.5, 'rgba(4,4,16,0.96)');
-    grad.addColorStop(1,   'rgba(0,0,0,0.92)');
+    grad.addColorStop(0,   'rgba(0,0,0,0.93)');
+    grad.addColorStop(0.5, 'rgba(6,6,18,0.97)');
+    grad.addColorStop(1,   'rgba(0,0,0,0.93)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, barY, W, barH);
 
     // Subtle left-side accent glow
-    const glowGrad = ctx.createLinearGradient(0, barY, 200, barY);
-    glowGrad.addColorStop(0, rgba(accent, 0.25));
+    const glowGrad = ctx.createLinearGradient(0, barY, 260, barY);
+    glowGrad.addColorStop(0, rgba(accent, 0.28));
     glowGrad.addColorStop(1, 'transparent');
     ctx.fillStyle = glowGrad;
-    ctx.fillRect(0, barY, 200, barH);
+    ctx.fillRect(0, barY, 260, barH);
 
-    const padX = 60;
+    const padX = 56;
     const midY = barY + barH / 2;
 
-    // Director-style uppercase game name top-left
+    // Director-style uppercase game name top-left (large & readable!)
     ctx.textAlign    = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillStyle    = rgba(accent, 0.55);
-    ctx.font         = `400 12px 'Space Mono', monospace`;
-    // Simulate letter-spacing by drawing each char with offset
+    ctx.fillStyle    = readableAccent;
+    ctx.font         = `800 ${Math.round(23 * ts)}px 'Space Mono', monospace`;
     const gameName = (config.gameName || '').toUpperCase();
-    let cx = padX;
-    for (const ch of gameName) {
-      ctx.fillText(ch, cx, barY + 18);
-      cx += ctx.measureText(ch).width + 3;
-    }
+    ctx.fillText(gameName, padX, barY + 22, W - padX * 2 - 140);
 
     // Large title centered vertically
     ctx.save();
     ctx.shadowColor = accent;
     ctx.shadowBlur  = 20;
     ctx.fillStyle   = fontColor;
-    ctx.font        = `900 58px ${font}`;
+    ctx.font        = `900 ${Math.round(54 * ts)}px ${font}`;
     ctx.textBaseline = 'middle';
-    ctx.fillText(config.trackTitle || '', padX, midY - 4, W - padX * 2);
+    ctx.fillText(config.trackTitle || '', padX, midY + 2, W - padX * 2);
     ctx.restore();
 
-    // Artist bottom-left
-    ctx.fillStyle    = rgba(fontColor, 0.55);
-    ctx.font         = `400 20px ${font}`;
+    // Artist + optional studio bottom-left (crisp & bright)
+    const artistLine = [config.artist, config.gameStudio].filter(Boolean).join('  —  ');
+    ctx.fillStyle    = rgba(fontColor, 0.90);
+    ctx.font         = `600 ${Math.round(27 * ts)}px ${font}`;
     ctx.textBaseline = 'bottom';
-    ctx.fillText(config.artist || '', padX, barY + barH - 18, W - padX * 2);
+    ctx.fillText(artistLine, padX, barY + barH - 22, W - padX * 2);
 
     // Year badge top-right
     if (config.gameYear) {
       ctx.textAlign    = 'right';
       ctx.textBaseline = 'top';
-      ctx.fillStyle    = rgba(accent, 0.40);
-      ctx.font         = `700 32px ${font}`;
+      ctx.fillStyle    = readableAccent;
+      ctx.font         = `800 ${Math.round(32 * ts)}px ${font}`;
       ctx.fillText(config.gameYear, W - padX, barY + 18);
     }
   }
 
   // ═══════════════════════════════════════
-  // STYLE 7: POLAROID — photo card with white border
+  // STYLE 7: POLAROID — photo card with warm paper border
   // ═══════════════════════════════════════
   function drawCardPolaroid(font, fontColor, introSlide) {
-    const cardW    = 480;
-    const padding  = 18;
+    const ts       = getCardTextScale();
+    const cardW    = 520;
+    const padding  = 20;
     const photoSize = cardW - padding * 2;
-    const textAreaH = 110;
+    const textAreaH = Math.round(148 * Math.max(1, ts * 0.95));
     const cardH    = padding + photoSize + 10 + textAreaH + padding;
     const cardX    = CX - cardW / 2;
-    const cardY    = H * (config.cardPositionY ?? 0.52) + (1 - introSlide) * 80;
+    const cardY    = H * (config.cardPositionY ?? 0.50) + (1 - introSlide) * 80;
     const tilt     = (2 * Math.PI) / 180;
 
     ctx.save();
@@ -1638,16 +2907,16 @@ export function createRenderer(canvas) {
 
     // Drop shadow
     ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.55)';
-    ctx.shadowBlur   = 28;
+    ctx.shadowColor = 'rgba(0,0,0,0.58)';
+    ctx.shadowBlur   = 30;
     ctx.shadowOffsetX = 6;
-    ctx.shadowOffsetY = 10;
-    ctx.fillStyle = '#f0ebe3';
+    ctx.shadowOffsetY = 12;
+    ctx.fillStyle = '#f3eee6';
     ctx.fillRect(cardX, cardY, cardW, cardH);
     ctx.restore();
 
     // Paper background
-    ctx.fillStyle = '#f0ebe3';
+    ctx.fillStyle = '#f3eee6';
     ctx.fillRect(cardX, cardY, cardW, cardH);
 
     // Photo area
@@ -1661,7 +2930,7 @@ export function createRenderer(canvas) {
       ctx.rect(photoX, photoY, photoSize, photoSize);
       ctx.clip();
       drawImageCover(ctx, img, photoX, photoY, photoSize, photoSize);
-      ctx.fillStyle = 'rgba(160,100,40,0.07)';
+      ctx.fillStyle = 'rgba(160,100,40,0.06)';
       ctx.fillRect(photoX, photoY, photoSize, photoSize);
       ctx.restore();
     } else {
@@ -1674,28 +2943,1812 @@ export function createRenderer(canvas) {
     }
 
     // Photo border
-    ctx.strokeStyle = 'rgba(0,0,0,0.1)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+    ctx.lineWidth = 1.5;
     ctx.strokeRect(photoX, photoY, photoSize, photoSize);
 
-    // Text area (dark ink on white)
-    let textY = photoY + photoSize + 12;
+    // Text area (high-contrast dark ink on warm paper)
+    let textY = photoY + photoSize + 14;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
 
-    ctx.fillStyle = '#1a1510';
-    ctx.font = `800 26px ${font}`;
-    textY = wrapText(ctx, config.trackTitle, cardX + padding, textY, cardW - padding * 2, 32) + 3;
+    const titleSz = Math.round(30 * ts);
+    ctx.fillStyle = '#120f0b';
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, cardX + padding, textY, cardW - padding * 2, Math.round(titleSz * 1.16)) + 5;
 
-    ctx.fillStyle = '#4a4035';
-    ctx.font = `500 17px ${font}`;
-    textY = wrapText(ctx, config.artist, cardX + padding, textY, cardW - padding * 2, 22) + 4;
+    const artistSz = Math.round(23 * ts);
+    ctx.fillStyle = '#2d251d';
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, cardX + padding, textY, cardW - padding * 2, Math.round(artistSz * 1.18)) + 6;
 
-    ctx.fillStyle = '#7a6a55';
-    ctx.font = `500 13px 'Space Mono', monospace`;
-    wrapText(ctx, (config.gameName || '').toUpperCase(), cardX + padding, textY, cardW - padding * 2, 17);
+    const gameSz = Math.round(18 * ts);
+    ctx.fillStyle = '#4a3d2f';
+    ctx.font = `700 ${gameSz}px 'Space Mono', monospace`;
+    const gameLine = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    wrapText(ctx, gameLine, cardX + padding, textY, cardW - padding * 2, Math.round(gameSz * 1.24));
 
     ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 8: PLAYER — Spotify / Streaming audio player card
+  // ═══════════════════════════════════════
+  function drawCardPlayer(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 890;
+    const cardH  = config.cardHeight || 270;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 70;
+    const r      = 26;
+    const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Frosted dark player container
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.62)';
+    ctx.shadowBlur = 36;
+    ctx.shadowOffsetY = 14;
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    const bgGrad = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY + cardH);
+    bgGrad.addColorStop(0, 'rgba(14, 15, 28, 0.92)');
+    bgGrad.addColorStop(1, 'rgba(8, 9, 18, 0.95)');
+    ctx.fillStyle = bgGrad;
+    ctx.fill();
+    ctx.restore();
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.strokeStyle = rgba(accent, 0.42);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Left square art / gameplay
+    const pad = 22;
+    const barZoneH = 66;
+    const artSize = Math.max(96, Math.min(168, cardH - barZoneH - pad - 10));
+    const artX = cardX + pad;
+    const artY = cardY + pad;
+
+    const didGP = drawGameplayInRect(artX, artY, artSize, artSize, 16);
+    if (!didGP) {
+      if (coverImg || gameImg) {
+        ctx.save();
+        roundRect(ctx, artX, artY, artSize, artSize, 16);
+        ctx.clip();
+        drawImageCover(ctx, coverImg || gameImg, artX, artY, artSize, artSize);
+        ctx.restore();
+      } else {
+        roundRect(ctx, artX, artY, artSize, artSize, 16);
+        ctx.fillStyle = rgba(accent, 0.22);
+        ctx.fill();
+      }
+      roundRect(ctx, artX, artY, artSize, artSize, 16);
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // Right info stack
+    const textX = artX + artSize + 22;
+    const textMaxW = cardX + cardW - textX - pad;
+    let textY = artY + 2;
+
+    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    if (gameStr) {
+      const tagH = drawGameTagPill(gameStr, textX, textY, textMaxW, accent, Math.round(19 * ts), false);
+      textY += tagH + 10;
+    }
+
+    const titleSz = Math.round(36 * ts);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.15)) + 6;
+
+    const artistSz = Math.round(26 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.90);
+    ctx.font = `600 ${artistSz}px ${font}`;
+    wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.16));
+
+    // Bottom live progress bar + transport controls
+    const barX = cardX + pad;
+    const barW = cardW - pad * 2;
+    const barY = cardY + cardH - 54;
+
+    const expStart = config.exportStart || 0;
+    const expDur = Math.max(1, (config.exportEnd || audioDuration || 30) - expStart);
+    const relTime = inThumbRender
+      ? expDur * 0.42
+      : Math.max(0, Math.min(expDur, audioCurrentTime - expStart));
+    const progress = Math.max(0.02, Math.min(1, relTime / expDur));
+
+    // Track rail
+    roundRect(ctx, barX, barY, barW, 8, 4);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.fill();
+
+    // Active fill
+    roundRect(ctx, barX, barY, Math.max(8, barW * progress), 8, 4);
+    const fillGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+    fillGrad.addColorStop(0, accent);
+    fillGrad.addColorStop(1, readableAccent);
+    ctx.fillStyle = fillGrad;
+    ctx.fill();
+
+    // Playhead dot
+    const dotX = barX + barW * progress;
+    ctx.beginPath();
+    ctx.arc(dotX, barY + 4, 8, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    // Timestamps + minimal transport icons
+    const metaY = barY + 20;
+    ctx.font = `700 18px 'Space Mono', monospace`;
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = rgba(fontColor, 0.80);
+    ctx.textAlign = 'left';
+    ctx.fillText(fmtCardSec(relTime), barX, metaY);
+    ctx.textAlign = 'right';
+    ctx.fillText(fmtCardSec(expDur), barX + barW, metaY);
+
+    // Crisp pure-vector Spotify/Apple Music transport controls (no OS color emojis)
+    const ctrlY = metaY + 9;
+    ctx.save();
+    // Center Pause button (white circle + 2 dark vertical bars)
+    ctx.beginPath();
+    ctx.arc(CX, ctrlY, 14, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.fillStyle = '#0a0b16';
+    roundRect(ctx, CX - 5.2, ctrlY - 6, 3.6, 12, 1.4);
+    ctx.fill();
+    roundRect(ctx, CX + 1.6, ctrlY - 6, 3.6, 12, 1.4);
+    ctx.fill();
+
+    // Previous track vector icon (|<)
+    ctx.fillStyle = rgba(fontColor, 0.82);
+    const prevX = CX - 44;
+    roundRect(ctx, prevX - 8, ctrlY - 6.5, 2.6, 13, 1);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(prevX - 4.5, ctrlY);
+    ctx.lineTo(prevX + 6.5, ctrlY - 6.5);
+    ctx.lineTo(prevX + 6.5, ctrlY + 6.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Next track vector icon (>|)
+    const nextX = CX + 44;
+    ctx.beginPath();
+    ctx.moveTo(nextX + 4.5, ctrlY);
+    ctx.lineTo(nextX - 6.5, ctrlY - 6.5);
+    ctx.lineTo(nextX - 6.5, ctrlY + 6.5);
+    ctx.closePath();
+    ctx.fill();
+    roundRect(ctx, nextX + 5.4, ctrlY - 6.5, 2.6, 13, 1);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 9: RETRO HUD — RPG / Console menu frame
+  // ═══════════════════════════════════════
+  function drawCardRetroHud(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 265;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 70;
+    const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
+    const headerH = Math.round(48 * Math.max(1, ts * 0.9));
+
+    // Classic RPG deep navy/charcoal panel
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.72)';
+    ctx.shadowBlur = 28;
+    ctx.shadowOffsetY = 10;
+    ctx.fillStyle = 'rgba(7, 10, 28, 0.94)';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+    ctx.restore();
+
+    // Double crisp pixel-style frame
+    ctx.strokeStyle = readableAccent;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(cardX + 2, cardY + 2, cardW - 4, cardH - 4);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(cardX + 9, cardY + 9, cardW - 18, cardH - 18);
+
+    // Top HUD header bar (Game Name + Year super visible!)
+    ctx.fillStyle = rgba(accent, 0.28);
+    ctx.fillRect(cardX + 10, cardY + 10, cardW - 20, headerH);
+    ctx.fillStyle = readableAccent;
+    ctx.fillRect(cardX + 10, cardY + 10 + headerH, cardW - 20, 2);
+
+    // Vector RPG play arrow + Game Name (no OS color emoji fallback)
+    const hdrCy = cardY + 10 + headerH / 2 + 1;
+    ctx.save();
+    ctx.fillStyle = readableAccent;
+    ctx.beginPath();
+    ctx.moveTo(cardX + 26, hdrCy - 7);
+    ctx.lineTo(cardX + 38, hdrCy);
+    ctx.lineTo(cardX + 26, hdrCy + 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 ${Math.round(22 * ts)}px 'Space Mono', monospace`;
+    const gameHeader = (config.gameName || 'VGM SOUNDTRACK').toUpperCase();
+    ctx.fillText(gameHeader, cardX + 48, hdrCy, cardW - 200);
+
+    if (config.gameYear) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = readableAccent;
+      ctx.font = `800 ${Math.round(22 * ts)}px 'Space Mono', monospace`;
+      ctx.fillText(`[${config.gameYear}]`, cardX + cardW - 26, cardY + 10 + headerH / 2 + 1);
+    }
+
+    // Body: optional gameplay on left + bold track/composer on right
+    const bodyY = cardY + 10 + headerH + 16;
+    const bodyH = cardY + cardH - bodyY - 20;
+    const gpW = config.gameplayW || 220;
+    const hasGP = drawGameplayInRect(cardX + 24, bodyY, gpW, Math.max(80, bodyH), 6);
+
+    const textX = hasGP ? cardX + 24 + gpW + 24 : cardX + 28;
+    const textMaxW = cardX + cardW - textX - 28;
+    let textY = bodyY + 2;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    const titleSz = Math.round(40 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist ? `♪ ${config.artist}` : '', textX, textY, textMaxW, Math.round(artistSz * 1.16)) + 6;
+
+    if (config.gameStudio) {
+      const studioSz = Math.round(18 * ts);
+      ctx.fillStyle = readableAccent;
+      ctx.font = `600 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio.toUpperCase(), textX, textY, textMaxW, Math.round(studioSz * 1.2));
+    }
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 10: PILL — Compact floating capsule
+  // ═══════════════════════════════════════
+  function drawCardPill(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 940;
+    const cardH  = config.cardHeight || 205;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.74) + (1 - introSlide) * 65;
+    const rad    = Math.min(cardH / 2, 46);
+    const accent = config.accentColor || '#a78bfa';
+
+    // Deep floating capsule
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 10;
+    roundRect(ctx, cardX, cardY, cardW, cardH, rad);
+    ctx.fillStyle = 'rgba(9, 10, 22, 0.92)';
+    ctx.fill();
+    ctx.restore();
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, rad);
+    ctx.strokeStyle = rgba(accent, 0.75);
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Left rounded preview (gameplay or cover art)
+    const pad = 20;
+    const mediaH = cardH - pad * 2;
+    const mediaW = Math.min(220, Math.round(mediaH * 1.25));
+    const mediaX = cardX + pad + 4;
+    const mediaY = cardY + pad;
+
+    const didGP = drawGameplayInRect(mediaX, mediaY, mediaW, mediaH, Math.min(mediaH / 2, 28));
+    let hasLeft = didGP;
+    if (!didGP && (coverImg || gameImg)) {
+      const sq = mediaH;
+      ctx.save();
+      roundRect(ctx, mediaX, mediaY, sq, sq, sq / 2);
+      ctx.clip();
+      drawImageCover(ctx, coverImg || gameImg, mediaX, mediaY, sq, sq);
+      ctx.restore();
+      roundRect(ctx, mediaX, mediaY, sq, sq, sq / 2);
+      ctx.strokeStyle = rgba(accent, 0.7);
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      hasLeft = true;
+    }
+
+    const leftW = didGP ? mediaW : (hasLeft ? mediaH : 0);
+    const textX = hasLeft ? mediaX + leftW + 24 : cardX + 38;
+    const textMaxW = cardX + cardW - textX - 34;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    let textY = cardY + 22;
+
+    const titleSz = Math.round(37 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 6;
+
+    const artistSz = Math.round(26 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `600 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.16)) + 10;
+
+    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    drawGameTagPill(gameStr, textX, textY, textMaxW, accent, Math.round(19 * ts), true);
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 11: EDITORIAL — Bold collector magazine card
+  // ═══════════════════════════════════════
+  function drawCardEditorial(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 255;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 70;
+    const r      = 16;
+    const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.65)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.fillStyle = 'rgba(10, 10, 18, 0.92)';
+    ctx.fill();
+    ctx.restore();
+
+    // Bold left vertical accent stripe clipped to card
+    ctx.save();
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.clip();
+    ctx.fillStyle = accent;
+    ctx.fillRect(cardX, cardY, 12, cardH);
+    ctx.restore();
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Optional compact gameplay on right
+    const gpW = config.gameplayW || 240;
+    const gpH = cardH - 40;
+    const gpX = cardX + cardW - gpW - 22;
+    const gpY = cardY + 20;
+    const hasGP = drawGameplayInRect(gpX, gpY, gpW, gpH, 12);
+
+    const textX = cardX + 34;
+    const textMaxW = (hasGP ? gpX - 22 : cardX + cardW - 30) - textX;
+    let textY = cardY + 24;
+
+    // Top row: Solid high-contrast GAME badge + Year
+    const gameLabel = (config.gameName || 'VGM').toUpperCase();
+    const tagH = drawGameTagPill(gameLabel, textX, textY, textMaxW - 90, accent, Math.round(21 * ts), true);
+    if (config.gameYear) {
+      ctx.save();
+      ctx.font = `800 ${Math.round(24 * ts)}px 'Space Mono', monospace`;
+      ctx.fillStyle = readableAccent;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(config.gameYear, textX + textMaxW, textY + tagH / 2 + 1);
+      ctx.restore();
+    }
+    textY += tagH + 14;
+
+    // Track Title XXL
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const titleSz = Math.round(42 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    // Composer + Studio
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    const compLine = [config.artist, config.gameStudio].filter(Boolean).join('  ·  ');
+    wrapText(ctx, compLine, textX, textY, textMaxW, Math.round(artistSz * 1.18));
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 12: CASSETTE — 90s Hi-Fi Audio Tape Label with spinning reels
+  // ═══════════════════════════════════════
+  function drawCardCassette(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 910;
+    const cardH  = config.cardHeight || 280;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.67) + (1 - introSlide) * 75;
+    const r      = 22;
+    const accent = config.accentColor || '#fb923c';
+    const headerH = Math.round(52 * Math.max(1, ts * 0.9));
+
+    // Outer plastic cassette shell
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.68)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    const shellGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+    shellGrad.addColorStop(0, '#1e1f2c');
+    shellGrad.addColorStop(1, '#10111a');
+    ctx.fillStyle = shellGrad;
+    ctx.fill();
+    ctx.restore();
+
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 4 subtle metallic corner screws
+    const scOff = 14;
+    [
+      [cardX + scOff, cardY + scOff],
+      [cardX + cardW - scOff, cardY + scOff],
+      [cardX + scOff, cardY + cardH - scOff],
+      [cardX + cardW - scOff, cardY + cardH - scOff],
+    ].forEach(([sx, sy]) => {
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fill();
+    });
+
+    // Inner recessed paper/matte sticker label
+    const pad = 24;
+    const lblX = cardX + pad;
+    const lblY = cardY + 18;
+    const lblW = cardW - pad * 2;
+    const lblH = cardH - 36;
+    const lblR = 12;
+
+    ctx.save();
+    roundRect(ctx, lblX, lblY, lblW, lblH, lblR);
+    ctx.clip();
+
+    // Dark warm label body
+    ctx.fillStyle = '#14131d';
+    ctx.fillRect(lblX, lblY, lblW, lblH);
+
+    // Top colored accent stripe ("SIDE A  •  GAME NAME")
+    ctx.fillStyle = accent;
+    ctx.fillRect(lblX, lblY, lblW, headerH);
+
+    // Thin secondary stripe right below header
+    ctx.fillStyle = config.secondaryColor || '#ffffff';
+    ctx.fillRect(lblX, lblY + headerH, lblW, 4);
+
+    // Subtle ruled notebook lines on the label
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    for (let ly = lblY + headerH + 34; ly < lblY + lblH - 12; ly += 32) {
+      ctx.beginPath();
+      ctx.moveTo(lblX + 16, ly);
+      ctx.lineTo(lblX + lblW - 16, ly);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Label border
+    roundRect(ctx, lblX, lblY, lblW, lblH, lblR);
+    ctx.strokeStyle = rgba(accent, 0.55);
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Header text (auto-contrasted ink on accent stripe)
+    const ink = contrastInkFor(accent);
+    ctx.save();
+    ctx.fillStyle = ink;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = `900 ${Math.round(22 * ts)}px 'Space Mono', monospace`;
+    const sideText = `A  •  ${(config.gameName || 'VGM TAPE').toUpperCase()}`;
+    ctx.fillText(sideText, lblX + 18, lblY + headerH / 2 + 1, lblW - 170);
+
+    ctx.textAlign = 'right';
+    ctx.font = `800 ${Math.round(19 * ts)}px 'Space Mono', monospace`;
+    ctx.fillText(config.gameYear ? `HI-FI ${config.gameYear}` : 'C-60 OST', lblX + lblW - 18, lblY + headerH / 2 + 1);
+    ctx.restore();
+
+    // Body: left text + right gameplay OR animated spinning tape reels!
+    const bodyY = lblY + headerH + 16;
+    const bodyH = lblY + lblH - bodyY - 14;
+    const rightW = 240;
+    const rightX = lblX + lblW - rightW - 16;
+
+    const didGP = drawGameplayInRect(rightX, bodyY, rightW, Math.max(80, bodyH), 10);
+    if (!didGP) {
+      // Translucent cassette tape window with 2 spinning spools!
+      const winH = Math.min(108, Math.max(74, bodyH - 8));
+      const winY = bodyY + (bodyH - winH) / 2;
+      roundRect(ctx, rightX, winY, rightW, winH, 12);
+      ctx.fillStyle = 'rgba(4, 4, 10, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Tape strip connecting both reels
+      const reelR = Math.min(34, winH * 0.34);
+      const r1x = rightX + rightW * 0.28;
+      const r2x = rightX + rightW * 0.72;
+      const ry = winY + winH / 2;
+      ctx.fillStyle = 'rgba(255,255,255,0.10)';
+      ctx.fillRect(r1x, ry - reelR * 0.45, r2x - r1x, reelR * 0.9);
+
+      [r1x, r2x].forEach((rx, idx) => {
+        ctx.save();
+        ctx.translate(rx, ry);
+        // Spool tape ring
+        ctx.beginPath();
+        ctx.arc(0, 0, reelR + (idx === 0 ? 7 : 4), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(30, 24, 22, 0.95)';
+        ctx.fill();
+        ctx.strokeStyle = rgba(accent, 0.55);
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Spinning hub teeth (spins with music!)
+        ctx.rotate(rotation * 2.2 + idx * 0.7);
+        ctx.beginPath();
+        ctx.arc(0, 0, reelR * 0.68, 0, Math.PI * 2);
+        ctx.fillStyle = '#e5e7eb';
+        ctx.fill();
+        for (let t = 0; t < 6; t++) {
+          const a = (t / 6) * Math.PI * 2;
+          ctx.fillStyle = '#11121a';
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * reelR * 0.35, Math.sin(a) * reelR * 0.35);
+          ctx.arc(0, 0, reelR * 0.66, a - 0.16, a + 0.16);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(0, 0, reelR * 0.30, 0, Math.PI * 2);
+        ctx.fillStyle = '#090910';
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
+    const textX = lblX + 20;
+    const textMaxW = rightX - textX - 18;
+    let textY = bodyY + 2;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    const titleSz = Math.round(38 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    const artistSz = Math.round(27 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist ? `♪ ${config.artist}` : '', textX, textY, textMaxW, Math.round(artistSz * 1.16)) + 6;
+
+    if (config.gameStudio) {
+      const studioSz = Math.round(18 * ts);
+      ctx.fillStyle = ensureReadableAccent(accent);
+      ctx.font = `600 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio.toUpperCase(), textX, textY, textMaxW, Math.round(studioSz * 1.2));
+    }
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 13: JRPG DIALOGUE — Classic FF7 / Chrono Trigger dialogue box
+  // ═══════════════════════════════════════
+  function drawCardDialogue(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 940;
+    const cardH  = config.cardHeight || 270;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 70;
+    const r      = 16;
+    const accent = config.accentColor || '#38bdf8';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Classic JRPG vertical royal-blue/tinted deep gradient
+    const bgHex = config.cardBgColor && config.cardBgColor !== '#7c3aed' ? config.cardBgColor : '#122266';
+    const { r: br, g: bg, b: bb } = hexToRgb(bgHex);
+    const topCol = `rgba(${Math.min(255, Math.round(br * 1.35 + 14))}, ${Math.min(255, Math.round(bg * 1.35 + 18))}, ${Math.min(255, Math.round(bb * 1.45 + 32))}, 0.94)`;
+    const botCol = `rgba(${Math.round(br * 0.45)}, ${Math.round(bg * 0.45)}, ${Math.round(bb * 0.55 + 12)}, 0.96)`;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    const boxGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
+    boxGrad.addColorStop(0, topCol);
+    boxGrad.addColorStop(1, botCol);
+    ctx.fillStyle = boxGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Iconic crisp double white JRPG border
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.lineWidth = 4.5;
+    ctx.stroke();
+
+    roundRect(ctx, cardX + 7, cardY + 7, cardW - 14, cardH - 14, Math.max(6, r - 5));
+    ctx.strokeStyle = rgba(accent, 0.55);
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Protruding top-left Nameplate Tab (GAME NAME · YEAR)
+    const plateText = [config.gameName || 'JRPG OST', config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    const plateFontSz = Math.round(21 * ts);
+    ctx.save();
+    ctx.font = `900 ${plateFontSz}px 'Space Mono', monospace`;
+    const plateW = Math.min(cardW - 60, ctx.measureText(plateText).width + 44);
+    const plateH = Math.round(plateFontSz * 1.85);
+    const plateX = cardX + 26;
+    const plateY = cardY - plateH * 0.58;
+
+    roundRect(ctx, plateX, plateY, plateW, plateH, 10);
+    ctx.fillStyle = '#090c22';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    ctx.fillStyle = readableAccent;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(plateText, plateX + 20, plateY + plateH / 2 + 1, plateW - 40);
+    ctx.restore();
+
+    // Left RPG Portrait frame (gameplay or cover art)
+    const pad = 26;
+    const portSize = Math.max(100, Math.min(185, cardH - pad * 2 - 12));
+    const portX = cardX + pad;
+    const portY = cardY + Math.round((cardH - portSize) / 2) + 6;
+
+    const didGP = drawGameplayInRect(portX, portY, portSize, portSize, 10);
+    let hasPort = didGP;
+    if (!didGP && (coverImg || gameImg)) {
+      ctx.save();
+      roundRect(ctx, portX, portY, portSize, portSize, 10);
+      ctx.clip();
+      drawImageCover(ctx, coverImg || gameImg, portX, portY, portSize, portSize);
+      ctx.restore();
+      roundRect(ctx, portX, portY, portSize, portSize, 10);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      hasPort = true;
+    }
+
+    // Dialogue text block
+    const textX = hasPort ? portX + portSize + 26 : cardX + 34;
+    const textMaxW = cardX + cardW - textX - 44;
+    let textY = cardY + 38;
+
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetX = 2;
+    ctx.shadowOffsetY = 3;
+
+    const titleSz = Math.round(40 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.16)) + 10;
+
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.94);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist ? `“${config.artist}”` : '', textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 8;
+
+    if (config.gameStudio) {
+      const studioSz = Math.round(19 * ts);
+      ctx.fillStyle = readableAccent;
+      ctx.font = `700 ${studioSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio.toUpperCase(), textX, textY, textMaxW, Math.round(studioSz * 1.2));
+    }
+    ctx.restore();
+
+    // Blinking RPG advance triangle ▼ in bottom-right corner
+    const bob = inThumbRender ? 0 : Math.sin(time * 6) * 4;
+    const triX = cardX + cardW - 34;
+    const triY = cardY + cardH - 28 + bob;
+    ctx.save();
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = readableAccent;
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.moveTo(triX - 10, triY - 6);
+    ctx.lineTo(triX + 10, triY - 6);
+    ctx.lineTo(triX, triY + 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 14: COMIC POP — Persona 5 / Jet Set Radio bold angled card
+  // ═══════════════════════════════════════
+  function drawCardComic(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 910;
+    const cardH  = config.cardHeight || 255;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 75;
+    const accent = config.accentColor || '#ef4444';
+    const sec    = config.secondaryColor || '#facc15';
+    const tilt   = (-1.7 * Math.PI) / 180;
+
+    ctx.save();
+    ctx.translate(CX, cardY + cardH / 2);
+    ctx.rotate(tilt);
+    ctx.translate(-CX, -(cardY + cardH / 2));
+
+    // Hard zero-blur pop-art offset shadow in accent color
+    ctx.fillStyle = accent;
+    ctx.fillRect(cardX + 13, cardY + 13, cardW, cardH);
+    ctx.strokeStyle = '#050508';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(cardX + 13, cardY + 13, cardW, cardH);
+
+    // Main pitch-black bold card with crisp white outer border
+    ctx.fillStyle = '#0a0a10';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+
+    // Subtle diagonal comic speed-stripe accent in background corner
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cardX, cardY, cardW, cardH);
+    ctx.clip();
+    ctx.fillStyle = rgba(accent, 0.16);
+    ctx.beginPath();
+    ctx.moveTo(cardX + cardW - 140, cardY);
+    ctx.lineTo(cardX + cardW, cardY);
+    ctx.lineTo(cardX + cardW, cardY + cardH);
+    ctx.lineTo(cardX + cardW - 230, cardY + cardH);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+    // Top-left loud skewed ribbon for GAME NAME · YEAR
+    const ribbonText = [config.gameName || 'ARCADE OST', config.gameYear].filter(Boolean).join(' // ').toUpperCase();
+    const ribSz = Math.round(22 * ts);
+    ctx.save();
+    ctx.font = `900 ${ribSz}px 'Outfit', sans-serif`;
+    const ribW = Math.min(cardW - 80, ctx.measureText(ribbonText).width + 44);
+    const ribH = Math.round(ribSz * 1.75);
+    const ribX = cardX - 8;
+    const ribY = cardY - ribH * 0.56;
+
+    ctx.fillStyle = '#050508';
+    ctx.fillRect(ribX + 6, ribY + 6, ribW, ribH);
+    ctx.fillStyle = accent;
+    ctx.fillRect(ribX, ribY, ribW, ribH);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(ribX, ribY, ribW, ribH);
+
+    ctx.fillStyle = contrastInkFor(accent);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(ribbonText, ribX + 20, ribY + ribH / 2 + 1, ribW - 36);
+    ctx.restore();
+
+    // Right gameplay inset
+    const gpW = config.gameplayW || 245;
+    const gpH = cardH - 44;
+    const gpX = cardX + cardW - gpW - 22;
+    const gpY = cardY + 22;
+    const hasGP = drawGameplayInRect(gpX, gpY, gpW, gpH, 4);
+
+    // Bold comic typography
+    const textX = cardX + 28;
+    const textMaxW = (hasGP ? gpX - 24 : cardX + cardW - 28) - textX;
+    let textY = cardY + 36;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    const titleSz = Math.round(44 * ts);
+    ctx.save();
+    ctx.font = `900 ${titleSz}px ${font}`;
+    ctx.fillStyle = '#000000';
+    wrapText(ctx, (config.trackTitle || '').toUpperCase(), textX + 4, textY + 4, textMaxW, Math.round(titleSz * 1.1));
+    ctx.fillStyle = fontColor;
+    textY = wrapText(ctx, (config.trackTitle || '').toUpperCase(), textX, textY, textMaxW, Math.round(titleSz * 1.1)) + 10;
+    ctx.restore();
+
+    // Composer in bright secondary highlight bar
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = ensureReadableAccent(sec);
+    ctx.font = `800 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist, textX, textY, textMaxW, Math.round(artistSz * 1.16)) + 6;
+
+    if (config.gameStudio) {
+      const stSz = Math.round(18 * ts);
+      ctx.fillStyle = rgba(fontColor, 0.78);
+      ctx.font = `700 ${stSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio.toUpperCase(), textX, textY, textMaxW, Math.round(stSz * 1.2));
+    }
+
+    ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 15: VHS / CRT OSD — Retro Broadcast Camcorder Display
+  // ═══════════════════════════════════════
+  function drawCardVhs(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 255;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 65;
+    const accent = config.accentColor || '#22d3ee';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Phosphor dark monitor panel
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.75)';
+    ctx.shadowBlur = 28;
+    ctx.fillStyle = 'rgba(3, 9, 12, 0.90)';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+    ctx.restore();
+
+    // Subtle internal CRT scanlines
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,255,255,0.035)';
+    for (let y = cardY + 4; y < cardY + cardH; y += 5) {
+      ctx.fillRect(cardX, y, cardW, 1.5);
+    }
+    ctx.restore();
+
+    // Viewfinder corner brackets (camcorder OSD)
+    const brk = 24;
+    ctx.strokeStyle = readableAccent;
+    ctx.lineWidth = 3.5;
+    [
+      [cardX, cardY, 1, 1],
+      [cardX + cardW, cardY, -1, 1],
+      [cardX, cardY + cardH, 1, -1],
+      [cardX + cardW, cardY + cardH, -1, -1],
+    ].forEach(([bx, by, dx, dy]) => {
+      ctx.beginPath();
+      ctx.moveTo(bx, by + dy * brk);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + dx * brk, by);
+      ctx.stroke();
+    });
+
+    // Top OSD status bar: ● PLAY on left, live HH:MM:SS timecode on right
+    const padX = 28;
+    const topY = cardY + 20;
+    const pulse = inThumbRender ? 1 : (0.55 + 0.45 * Math.sin(time * 5));
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cardX + padX + 7, topY + 11, 7, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(239, 68, 68, ${pulse})`;
+    ctx.shadowColor = '#ef4444';
+    ctx.shadowBlur = 10;
+    ctx.fill();
+    ctx.restore();
+
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${Math.round(20 * ts)}px 'Space Mono', monospace`;
+    ctx.fillText('PLAY', cardX + padX + 22, topY);
+    const playW = ctx.measureText('PLAY').width;
+    const triX0 = cardX + padX + 22 + playW + 10;
+    const triCy = topY + Math.round(10 * ts);
+    ctx.beginPath();
+    ctx.moveTo(triX0, triCy - 7);
+    ctx.lineTo(triX0 + 12, triCy);
+    ctx.lineTo(triX0, triCy + 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillText('SP', triX0 + 26, topY);
+
+    // Live VHS timecode
+    const tSec = inThumbRender ? 42 : Math.max(0, audioCurrentTime);
+    const mm = String(Math.floor(tSec / 60)).padStart(2, '0');
+    const ss = String(Math.floor(tSec % 60)).padStart(2, '0');
+    const ff = String(Math.floor((tSec % 1) * 30)).padStart(2, '0');
+    ctx.textAlign = 'right';
+    ctx.fillStyle = readableAccent;
+    ctx.fillText(`00:${mm}:${ss}:${ff}`, cardX + cardW - padX, topY);
+
+    // Divider line
+    ctx.fillStyle = rgba(accent, 0.35);
+    ctx.fillRect(cardX + padX, topY + Math.round(30 * ts), cardW - padX * 2, 1.5);
+
+    // Content area
+    const bodyY = topY + Math.round(42 * ts);
+    const gpW = config.gameplayW || 225;
+    const gpH = Math.max(80, cardY + cardH - bodyY - 20);
+    const gpX = cardX + cardW - gpW - padX;
+    const hasGP = drawGameplayInRect(gpX, bodyY, gpW, gpH, 4);
+
+    const textX = cardX + padX;
+    const textMaxW = (hasGP ? gpX - 20 : cardX + cardW - padX) - textX;
+    let textY = bodyY;
+
+    // Chromatic-glow Track Title
+    const titleSz = Math.round(38 * ts);
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.font = `900 ${titleSz}px 'Space Mono', monospace`;
+    ctx.fillStyle = 'rgba(255, 45, 100, 0.5)';
+    wrapText(ctx, (config.trackTitle || '').toUpperCase(), textX - 2, textY, textMaxW, Math.round(titleSz * 1.16));
+    ctx.fillStyle = 'rgba(0, 245, 255, 0.5)';
+    wrapText(ctx, (config.trackTitle || '').toUpperCase(), textX + 2, textY, textMaxW, Math.round(titleSz * 1.16));
+    ctx.fillStyle = fontColor;
+    textY = wrapText(ctx, (config.trackTitle || '').toUpperCase(), textX, textY, textMaxW, Math.round(titleSz * 1.16)) + 8;
+    ctx.restore();
+
+    // Composer
+    const artistSz = Math.round(25 * ts);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, config.artist || '', textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 10;
+
+    // Highlighted Game + Year OSD block
+    const gameLine = [config.gameName, config.gameYear].filter(Boolean).join(' — ').toUpperCase();
+    drawGameTagPill(gameLine, textX, textY, textMaxW, accent, Math.round(20 * ts), true);
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 16: VINYL SLEEVE — Luxury Audiophile / Collector Edition
+  // ═══════════════════════════════════════
+  function drawCardVinylSleeve(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 255;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 70;
+    const r      = 12;
+    const accent = config.accentColor || '#fbbf24';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Matte obsidian collector card
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.72)';
+    ctx.shadowBlur = 36;
+    ctx.shadowOffsetY = 14;
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    const bgGrad = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY + cardH);
+    bgGrad.addColorStop(0, 'rgba(14, 13, 18, 0.95)');
+    bgGrad.addColorStop(1, 'rgba(7, 7, 11, 0.97)');
+    ctx.fillStyle = bgGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Fine luxury outer + inner hairline borders
+    roundRect(ctx, cardX, cardY, cardW, cardH, r);
+    ctx.strokeStyle = rgba(accent, 0.72);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    roundRect(ctx, cardX + 8, cardY + 8, cardW - 16, cardH - 16, Math.max(4, r - 4));
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const pad = 28;
+    const topY = cardY + 22;
+
+    // Top metadata line: STEREO · OST on left, CAT. VGM-YEAR on right
+    ctx.textBaseline = 'top';
+    ctx.font = `700 ${Math.round(16 * ts)}px 'Space Mono', monospace`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = readableAccent;
+    ctx.fillText('HI-FI STEREO  •  ORIGINAL SOUNDTRACK', cardX + pad, topY);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = rgba(fontColor, 0.72);
+    ctx.fillText(`CAT. VGM-${config.gameYear || '001'}`, cardX + cardW - pad, topY);
+
+    // Fine gold/accent rule
+    const ruleY = topY + Math.round(28 * ts);
+    ctx.fillStyle = rgba(accent, 0.45);
+    ctx.fillRect(cardX + pad, ruleY, cardW - pad * 2, 1.2);
+
+    // Optional right gameplay
+    const bodyY = ruleY + 14;
+    const gpW = config.gameplayW || 225;
+    const gpH = Math.max(80, cardY + cardH - bodyY - 22);
+    const gpX = cardX + cardW - gpW - pad;
+    const hasGP = drawGameplayInRect(gpX, bodyY, gpW, gpH, 8);
+
+    const textX = cardX + pad;
+    const textMaxW = (hasGP ? gpX - 24 : cardX + cardW - pad) - textX;
+    let textY = bodyY;
+
+    // Prominent uppercase Game Name header
+    ctx.textAlign = 'left';
+    const gameSz = Math.round(23 * ts);
+    ctx.fillStyle = readableAccent;
+    ctx.font = `800 ${gameSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, (config.gameName || '').toUpperCase(), textX, textY, textMaxW, Math.round(gameSz * 1.2)) + 6;
+
+    // Elegant XXL Track Title
+    const titleSz = Math.round(42 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    // Composer & Studio
+    const artistSz = Math.round(26 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.90);
+    ctx.font = `600 ${artistSz}px ${font}`;
+    const compLine = [config.artist, config.gameStudio].filter(Boolean).join('  —  ');
+    wrapText(ctx, compLine, textX, textY, textMaxW, Math.round(artistSz * 1.18));
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 17: WINDOWS 95 / 98 — Classic 3D Beveled Retro OS Window
+  // ═══════════════════════════════════════
+  function drawCardWin95(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 275;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 70;
+    const accent = config.accentColor || '#008080';
+    const titleBarH = 44;
+    const statusH   = 32;
+
+    // 3D beveled outer Win95 shell
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.62)';
+    ctx.shadowBlur = 28;
+    ctx.shadowOffsetY = 12;
+    ctx.fillStyle = '#c0c0c0';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+    ctx.restore();
+
+    // Raised 3D outer bevel (white top/left, dark bottom/right)
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(cardX, cardY, cardW, 4);
+    ctx.fillRect(cardX, cardY, 4, cardH);
+    ctx.fillStyle = '#dfdfdf';
+    ctx.fillRect(cardX + 4, cardY + 4, cardW - 8, 2);
+    ctx.fillRect(cardX + 4, cardY + 4, 2, cardH - 8);
+    ctx.fillStyle = '#404040';
+    ctx.fillRect(cardX, cardY + cardH - 4, cardW, 4);
+    ctx.fillRect(cardX + cardW - 4, cardY, 4, cardH);
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(cardX + 4, cardY + cardH - 6, cardW - 8, 2);
+    ctx.fillRect(cardX + cardW - 6, cardY + 4, 2, cardH - 8);
+
+    // Classic navy-to-accent Win95 title bar
+    const tbX = cardX + 8;
+    const tbY = cardY + 8;
+    const tbW = cardW - 16;
+    const tbGrad = ctx.createLinearGradient(tbX, tbY, tbX + tbW, tbY);
+    tbGrad.addColorStop(0, '#000080');
+    tbGrad.addColorStop(1, accent);
+    ctx.fillStyle = tbGrad;
+    ctx.fillRect(tbX, tbY, tbW, titleBarH);
+
+    // Pure-vector mini CD/sound icon on titlebar left
+    ctx.beginPath();
+    ctx.arc(tbX + 20, tbY + titleBarH / 2, 10, 0, Math.PI * 2);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(tbX + 20, tbY + titleBarH / 2, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#000080';
+    ctx.fill();
+
+    // Titlebar path text
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${Math.round(19 * ts)}px 'Space Mono', monospace`;
+    const winTitle = `C:\\VGM\\${(config.gameName || 'SOUNDTRACK').toUpperCase()}.WAV`;
+    ctx.fillText(winTitle, tbX + 38, tbY + titleBarH / 2 + 1, tbW - 150);
+
+    // Pure-vector 3D Win95 window buttons: [ _ ] [ □ ] [ × ]
+    const btnSz = 28;
+    const btnY = tbY + (titleBarH - btnSz) / 2;
+    ['min', 'max', 'close'].forEach((kind, idx) => {
+      const bx = tbX + tbW - 8 - (3 - idx) * (btnSz + 4);
+      ctx.fillStyle = '#c0c0c0';
+      ctx.fillRect(bx, btnY, btnSz, btnSz);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(bx, btnY, btnSz, 2);
+      ctx.fillRect(bx, btnY, 2, btnSz);
+      ctx.fillStyle = '#404040';
+      ctx.fillRect(bx, btnY + btnSz - 2, btnSz, 2);
+      ctx.fillRect(bx + btnSz - 2, btnY, 2, btnSz);
+
+      ctx.strokeStyle = '#000000';
+      ctx.fillStyle = '#000000';
+      ctx.lineWidth = 2.4;
+      if (kind === 'min') {
+        ctx.fillRect(bx + 7, btnY + btnSz - 9, 12, 3);
+      } else if (kind === 'max') {
+        ctx.strokeRect(bx + 7, btnY + 7, 13, 12);
+        ctx.fillRect(bx + 7, btnY + 7, 13, 3.5);
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(bx + 8, btnY + 8);
+        ctx.lineTo(bx + btnSz - 8, btnY + btnSz - 8);
+        ctx.moveTo(bx + btnSz - 8, btnY + 8);
+        ctx.lineTo(bx + 8, btnY + btnSz - 8);
+        ctx.stroke();
+      }
+    });
+
+    // Recessed dark-terminal inner viewport (high contrast on all fonts!)
+    const inX = cardX + 12;
+    const inY = tbY + titleBarH + 8;
+    const inW = cardW - 24;
+    const inH = cardH - titleBarH - statusH - 30;
+    ctx.fillStyle = '#0b0e18';
+    ctx.fillRect(inX, inY, inW, inH);
+    // Sunken 3D bevel
+    ctx.fillStyle = '#404040';
+    ctx.fillRect(inX, inY, inW, 3);
+    ctx.fillRect(inX, inY, 3, inH);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(inX, inY + inH - 2, inW, 2);
+    ctx.fillRect(inX + inW - 2, inY, 2, inH);
+
+    // Optional gameplay inside sunken panel
+    const gpW = config.gameplayW || 215;
+    const gpH = Math.max(76, inH - 20);
+    const hasGP = drawGameplayInRect(inX + 12, inY + 10, gpW, gpH, 2);
+
+    const textX = hasGP ? inX + 12 + gpW + 20 : inX + 20;
+    const textMaxW = inX + inW - textX - 18;
+    let textY = inY + 16;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const titleSz = Math.round(38 * ts);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    const artistSz = Math.round(26 * ts);
+    ctx.fillStyle = ensureReadableAccent(accent);
+    ctx.font = `700 ${artistSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, config.artist || '', textX, textY, textMaxW, Math.round(artistSz * 1.18)) + 4;
+
+    if (config.gameStudio) {
+      const stSz = Math.round(18 * ts);
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+      ctx.font = `600 ${stSz}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio, textX, textY, textMaxW, Math.round(stSz * 1.2));
+    }
+
+    // Bottom Win95 sunken status bar
+    const sbY = inY + inH + 6;
+    ctx.fillStyle = '#b4b4b4';
+    ctx.fillRect(inX, sbY, inW, statusH - 6);
+    ctx.strokeStyle = '#808080';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(inX, sbY, inW, statusH - 6);
+
+    ctx.fillStyle = '#111111';
+    ctx.font = `700 16px 'Space Mono', monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${config.gameName || 'VGM'} ${config.gameYear ? `(${config.gameYear})` : ''}`, inX + 12, sbY + (statusH - 6) / 2 + 1, inW * 0.65);
+    ctx.textAlign = 'right';
+    ctx.fillText('STEREO  44.1kHz', inX + inW - 12, sbY + (statusH - 6) / 2 + 1);
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 18: BOSS BAR — Soulsborne / Elden Ring / Hollow Knight HP Bar
+  // ═══════════════════════════════════════
+  function drawCardBossBar(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 940;
+    const cardH  = config.cardHeight || 240;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.72) + (1 - introSlide) * 55;
+    const accent = config.accentColor || '#dc2626';
+    const gold   = config.secondaryColor || '#f59e0b';
+    const readableGold = ensureReadableAccent(gold);
+
+    // Dramatic dark radial fog behind the boss HUD (no boxy rectangle!)
+    ctx.save();
+    const fog = ctx.createRadialGradient(CX, cardY + cardH * 0.48, 40, CX, cardY + cardH * 0.48, cardW * 0.56);
+    fog.addColorStop(0, 'rgba(4, 3, 8, 0.86)');
+    fog.addColorStop(0.7, 'rgba(4, 3, 8, 0.52)');
+    fog.addColorStop(1, 'rgba(4, 3, 8, 0)');
+    ctx.fillStyle = fog;
+    ctx.fillRect(0, cardY - 40, W, cardH + 80);
+    ctx.restore();
+
+    // Epic Track Title (Boss Name) centered above the HP bar
+    const titleSz = Math.round(46 * ts);
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.shadowColor = 'rgba(0,0,0,0.95)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    const titleY = cardY + 14;
+    ctx.fillText(config.trackTitle || 'BOSS THEME', CX, titleY, cardW - 40);
+    ctx.restore();
+
+    // Ornate Boss HP Bar (progress drains smoothly from 100% -> 10% across track!)
+    const barW = cardW - 76;
+    const barH = 22;
+    const barX = CX - barW / 2;
+    const barY = titleY + Math.round(titleSz * 1.24) + 12;
+
+    const expStart = config.exportStart || 0;
+    const expDur = Math.max(1, (config.exportEnd || audioDuration || 30) - expStart);
+    const relTime = inThumbRender
+      ? expDur * 0.28
+      : Math.max(0, Math.min(expDur, audioCurrentTime - expStart));
+    const hpRatio = Math.max(0.08, 1 - (relTime / expDur) * 0.88);
+
+    // Dark empty HP trough
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = 'rgba(12, 8, 10, 0.94)';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.restore();
+
+    // Glowing crimson/accent HP fill
+    const fillW = Math.round(barW * hpRatio);
+    const hpGrad = ctx.createLinearGradient(barX, barY, barX, barY + barH);
+    hpGrad.addColorStop(0, ensureReadableAccent(accent));
+    hpGrad.addColorStop(0.45, accent);
+    hpGrad.addColorStop(1, '#450a0a');
+    ctx.fillStyle = hpGrad;
+    ctx.fillRect(barX + 2, barY + 2, Math.max(0, fillW - 4), barH - 4);
+
+    // Bright damage-edge glint at right tip of HP bar
+    if (fillW > 10) {
+      ctx.fillStyle = 'rgba(255, 245, 210, 0.85)';
+      ctx.fillRect(barX + fillW - 4, barY + 2, 3, barH - 4);
+    }
+
+    // Ornate metallic gold frame + diamond end-caps
+    ctx.strokeStyle = readableGold;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(barX, barY, barW, barH);
+    [barX - 10, barX + barW + 10].forEach(dx => {
+      const cy = barY + barH / 2;
+      ctx.fillStyle = readableGold;
+      ctx.beginPath();
+      ctx.moveTo(dx, cy - 8);
+      ctx.lineTo(dx + 8, cy);
+      ctx.lineTo(dx, cy + 8);
+      ctx.lineTo(dx - 8, cy);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // Game Name · Year + Composer underneath
+    const infoY = barY + barH + 18;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.shadowColor = 'rgba(0,0,0,0.95)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 3;
+
+    const gameSz = Math.round(24 * ts);
+    ctx.fillStyle = readableGold;
+    ctx.font = `800 ${gameSz}px 'Space Mono', monospace`;
+    const gameLine = [config.gameName, config.gameYear].filter(Boolean).join('  ·  ').toUpperCase();
+    ctx.fillText(gameLine, CX, infoY, cardW - 60);
+
+    const artistSz = Math.round(28 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    ctx.fillText(config.artist || '', CX, infoY + Math.round(gameSz * 1.4), cardW - 60);
+    ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 19: TICKET — Arcade / Concert Collector Stub with Barcode
+  // ═══════════════════════════════════════
+  function drawCardTicket(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 940;
+    const cardH  = config.cardHeight || 255;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 70;
+    const accent = config.accentColor || '#f97316';
+    const readableAccent = ensureReadableAccent(accent);
+    const notchR = 22;
+    const perfX  = cardX + cardW - 195;
+
+    // Ticket path with authentic semicircular side & perforation notches
+    const traceTicket = () => {
+      const r = 16;
+      const midY = cardY + cardH / 2;
+      ctx.beginPath();
+      ctx.moveTo(cardX + r, cardY);
+      ctx.lineTo(perfX - 12, cardY);
+      ctx.arc(perfX, cardY, 12, Math.PI, 0, true);
+      ctx.lineTo(cardX + cardW - r, cardY);
+      ctx.arcTo(cardX + cardW, cardY, cardX + cardW, cardY + r, r);
+      ctx.lineTo(cardX + cardW, midY - notchR);
+      ctx.arc(cardX + cardW, midY, notchR, -Math.PI / 2, Math.PI / 2, true);
+      ctx.lineTo(cardX + cardW, cardY + cardH - r);
+      ctx.arcTo(cardX + cardW, cardY + cardH, cardX + cardW - r, cardY + cardH, r);
+      ctx.lineTo(perfX + 12, cardY + cardH);
+      ctx.arc(perfX, cardY + cardH, 12, 0, Math.PI, true);
+      ctx.lineTo(cardX + r, cardY + cardH);
+      ctx.arcTo(cardX, cardY + cardH, cardX, cardY + cardH - r, r);
+      ctx.lineTo(cardX, midY + notchR);
+      ctx.arc(cardX, midY, notchR, Math.PI / 2, -Math.PI / 2, true);
+      ctx.lineTo(cardX, cardY + r);
+      ctx.arcTo(cardX, cardY, cardX + r, cardY, r);
+      ctx.closePath();
+    };
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.68)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    traceTicket();
+    ctx.fillStyle = '#13131f';
+    ctx.fill();
+    ctx.restore();
+
+    // Accent top ribbon inside ticket
+    ctx.save();
+    traceTicket();
+    ctx.clip();
+    ctx.fillStyle = accent;
+    ctx.fillRect(cardX, cardY, perfX - cardX, 46);
+    ctx.restore();
+
+    // Ticket outer border
+    traceTicket();
+    ctx.strokeStyle = rgba(accent, 0.78);
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Dashed vertical tear perforation
+    ctx.save();
+    ctx.setLineDash([7, 7]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(perfX, cardY + 18);
+    ctx.lineTo(perfX, cardY + cardH - 18);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Top ribbon text (ADMIT ONE • GAME NAME)
+    ctx.save();
+    ctx.fillStyle = contrastInkFor(accent);
+    ctx.font = `900 ${Math.round(21 * ts)}px 'Space Mono', monospace`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`ADMIT ONE  •  ${(config.gameName || 'VGM LIVE').toUpperCase()}`, cardX + 34, cardY + 24, perfX - cardX - 54);
+    ctx.restore();
+
+    // Main ticket body (left of perforation)
+    const bodyY = cardY + 60;
+    const gpW = config.gameplayW || 185;
+    const gpH = Math.max(80, cardY + cardH - bodyY - 20);
+    const hasGP = drawGameplayInRect(cardX + 32, bodyY, gpW, gpH, 10);
+
+    const textX = hasGP ? cardX + 32 + gpW + 20 : cardX + 36;
+    const textMaxW = perfX - textX - 20;
+    let textY = bodyY + 4;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const titleSz = Math.round(40 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.14)) + 8;
+
+    const artistSz = Math.round(27 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.92);
+    ctx.font = `700 ${artistSz}px ${font}`;
+    textY = wrapText(ctx, config.artist || '', textX, textY, textMaxW, Math.round(artistSz * 1.16)) + 6;
+
+    if (config.gameStudio) {
+      ctx.fillStyle = readableAccent;
+      ctx.font = `700 ${Math.round(18 * ts)}px 'Space Mono', monospace`;
+      wrapText(ctx, config.gameStudio.toUpperCase(), textX, textY, textMaxW, 22);
+    }
+
+    // Right stub: Year + deterministic crisp vector barcode!
+    const stubCx = perfX + (cardX + cardW - perfX) / 2 - 4;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = readableAccent;
+    ctx.font = `900 ${Math.round(28 * ts)}px 'Space Mono', monospace`;
+    ctx.fillText(config.gameYear || 'OST', stubCx, cardY + 22);
+
+    // Pure-vector barcode
+    const bcW = 114;
+    const bcH = Math.max(60, cardH - 115);
+    const bcX = stubCx - bcW / 2;
+    const bcY = cardY + 66;
+    const pattern = [3, 1, 2, 1, 4, 2, 1, 3, 1, 2, 2, 1, 3, 2, 1, 4, 1, 2, 3, 1, 2, 1, 3];
+    let curX = bcX;
+    for (let i = 0; i < pattern.length && curX < bcX + bcW; i++) {
+      const w = pattern[i] * 2.3;
+      if (i % 2 === 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.86)';
+        ctx.fillRect(curX, bcY, Math.min(w, bcX + bcW - curX), bcH);
+      }
+      curX += w;
+    }
+
+    ctx.fillStyle = 'rgba(255,255,255,0.58)';
+    ctx.font = `700 14px 'Space Mono', monospace`;
+    ctx.fillText(`NO. 0${config.gameYear || '1998'}`, stubCx, bcY + bcH + 10);
+    ctx.restore();
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 20: GAMEBOY SCREEN — Handheld Console Bezel + Glowing LCD
+  // ═══════════════════════════════════════
+  function drawCardGameboyScreen(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 920;
+    const cardH  = config.cardHeight || 275;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 70;
+    const accent = config.accentColor || '#84cc16';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Classic thick handheld dark-slate bezel (rounded bottom-right corner!)
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.68)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, [20, 20, 48, 20]);
+    ctx.fillStyle = '#2c2f3d';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, [20, 20, 48, 20]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Top decorative dual stripes + "DOT MATRIX WITH STEREO SOUND"
+    const topStrY = cardY + 18;
+    ctx.fillStyle = '#991b1b';
+    ctx.fillRect(cardX + 28, topStrY, cardW * 0.23, 3);
+    ctx.fillRect(cardX + cardW - 28 - cardW * 0.23, topStrY, cardW * 0.23, 3);
+    ctx.fillStyle = '#3b4a9a';
+    ctx.fillRect(cardX + 28, topStrY + 6, cardW * 0.23, 3);
+    ctx.fillRect(cardX + cardW - 28 - cardW * 0.23, topStrY + 6, cardW * 0.23, 3);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.72)';
+    ctx.font = `700 13px 'Space Mono', monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('DOT MATRIX WITH STEREO SOUND', CX, topStrY + 4);
+
+    // Glowing red BATTERY LED on left bezel
+    const ledX = cardX + 34;
+    const ledY = cardY + cardH * 0.44;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(ledX, ledY, 7, 0, Math.PI * 2);
+    ctx.fillStyle = '#ef4444';
+    ctx.shadowColor = '#ef4444';
+    ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255,255,255,0.58)';
+    ctx.font = `700 10px 'Space Mono', monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText('BATT', ledX, ledY + 18);
+
+    // Recessed backlit LCD display
+    const lcdX = cardX + 68;
+    const lcdY = cardY + 38;
+    const lcdW = cardW - 102;
+    const lcdH = cardH - 58;
+
+    ctx.save();
+    roundRect(ctx, lcdX, lcdY, lcdW, lcdH, 10);
+    const lcdGrad = ctx.createLinearGradient(lcdX, lcdY, lcdX, lcdY + lcdH);
+    lcdGrad.addColorStop(0, 'rgba(10, 22, 16, 0.96)');
+    lcdGrad.addColorStop(1, 'rgba(6, 14, 12, 0.98)');
+    ctx.fillStyle = lcdGrad;
+    ctx.fill();
+
+    // Subtle backlit accent wash + dot-matrix grid
+    ctx.clip();
+    ctx.fillStyle = rgba(accent, 0.14);
+    ctx.fillRect(lcdX, lcdY, lcdW, lcdH);
+    ctx.fillStyle = 'rgba(255,255,255,0.03)';
+    for (let gy = lcdY; gy < lcdY + lcdH; gy += 6) {
+      ctx.fillRect(lcdX, gy, lcdW, 1);
+    }
+    ctx.restore();
+
+    roundRect(ctx, lcdX, lcdY, lcdW, lcdH, 10);
+    ctx.strokeStyle = rgba(accent, 0.62);
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Optional gameplay inside LCD
+    const gpW = config.gameplayW || 200;
+    const gpH = Math.max(76, lcdH - 24);
+    const hasGP = drawGameplayInRect(lcdX + 14, lcdY + 12, gpW, gpH, 6);
+
+    const textX = hasGP ? lcdX + 14 + gpW + 20 : lcdX + 22;
+    const textMaxW = lcdX + lcdW - textX - 18;
+    let textY = lcdY + 16;
+
+    const gameStr = [config.gameName, config.gameYear].filter(Boolean).join(' · ').toUpperCase();
+    if (gameStr) {
+      const th = drawGameTagPill(gameStr, textX, textY, textMaxW, accent, Math.round(18 * ts), true);
+      textY += th + 10;
+    }
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const titleSz = Math.round(36 * ts);
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.15)) + 6;
+
+    const artistSz = Math.round(24 * ts);
+    ctx.fillStyle = readableAccent;
+    ctx.font = `700 ${artistSz}px 'Space Mono', monospace`;
+    wrapText(ctx, config.artist || '', textX, textY, textMaxW, Math.round(artistSz * 1.18));
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 21: MANGA / ANIME EYECATCH — Bold Ink Panel with Halftones
+  // ═══════════════════════════════════════
+  function drawCardManga(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 930;
+    const cardH  = config.cardHeight || 260;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.69) + (1 - introSlide) * 70;
+    const accent = config.accentColor || '#f43f5e';
+    const sec    = config.secondaryColor || '#06b6d4';
+
+    // Hard ink offset shadow
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(cardX + 10, cardY + 10, cardW, cardH);
+
+    // Crisp bright manga paper panel
+    ctx.fillStyle = '#f8f7f3';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+
+    // Halftone dot corner accent + speedlines clipped inside panel
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cardX, cardY, cardW, cardH);
+    ctx.clip();
+
+    // Accent diagonal slash strip on left
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.moveTo(cardX, cardY);
+    ctx.lineTo(cardX + 74, cardY);
+    ctx.lineTo(cardX + 46, cardY + cardH);
+    ctx.lineTo(cardX, cardY + cardH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle comic halftone dots on top-right
+    ctx.fillStyle = rgba(sec, 0.22);
+    for (let r = 0; r < 6; r++) {
+      for (let c = 0; c < 10; c++) {
+        const dotR = Math.max(1.2, 4.2 - r * 0.55);
+        ctx.beginPath();
+        ctx.arc(cardX + cardW - 22 - c * 16, cardY + 18 + r * 14, dotR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // Thick black ink frame
+    ctx.strokeStyle = '#09090d';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+    // Vertical "OST" stamp inside left accent stripe
+    ctx.save();
+    ctx.translate(cardX + 30, cardY + cardH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = contrastInkFor(accent);
+    ctx.font = `900 28px 'Space Mono', monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(config.gameYear ? `OST • ${config.gameYear}` : 'ORIGINAL OST', 0, 0);
+    ctx.restore();
+
+    // Right gameplay framed in thick black manga panel border
+    const gpW = config.gameplayW || 240;
+    const gpH = cardH - 36;
+    const gpX = cardX + cardW - gpW - 20;
+    const gpY = cardY + 18;
+    const hasGP = drawGameplayInRect(gpX, gpY, gpW, gpH, 2);
+    if (hasGP) {
+      ctx.strokeStyle = '#09090d';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(gpX, gpY, gpW, gpH);
+    }
+
+    // High-contrast black ink text on manga paper
+    const textX = cardX + 86;
+    const textMaxW = (hasGP ? gpX - 24 : cardX + cardW - 28) - textX;
+    let textY = cardY + 24;
+
+    // Black ink game tag box
+    const gameLabel = (config.gameName || 'ANIME / VGM').toUpperCase();
+    ctx.save();
+    const gSz = Math.round(20 * ts);
+    ctx.font = `900 ${gSz}px 'Space Mono', monospace`;
+    const gw = Math.min(textMaxW, ctx.measureText(gameLabel).width + 26);
+    const gh = gSz + 14;
+    ctx.fillStyle = '#09090d';
+    ctx.fillRect(textX, textY, gw, gh);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(gameLabel, textX + 13, textY + gh / 2 + 1, gw - 24);
+    ctx.restore();
+    textY += gh + 14;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const titleSz = Math.round(42 * ts);
+    ctx.fillStyle = '#09090d';
+    ctx.font = `900 ${titleSz}px ${font}`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.12)) + 8;
+
+    const artistSz = Math.round(27 * ts);
+    ctx.fillStyle = '#27272a';
+    ctx.font = `700 ${artistSz}px ${font}`;
+    const compStr = [config.artist, config.gameStudio].filter(Boolean).join('  //  ');
+    wrapText(ctx, compStr, textX, textY, textMaxW, Math.round(artistSz * 1.18));
+  }
+
+  // ═══════════════════════════════════════
+  // STYLE 22: CYBER TERMINAL / CODEC — Metal Gear Solid / Matrix HUD
+  // ═══════════════════════════════════════
+  function drawCardCyberTerminal(font, fontColor, introSlide) {
+    const ts     = getCardTextScale();
+    const cardW  = 930;
+    const cardH  = config.cardHeight || 265;
+    const cardX  = CX - cardW / 2;
+    const cardY  = H * (config.cardPositionY ?? 0.68) + (1 - introSlide) * 65;
+    const accent = config.accentColor || '#22c55e';
+    const readableAccent = ensureReadableAccent(accent);
+
+    // Deep dark terminal grid backdrop
+    ctx.save();
+    ctx.shadowColor = rgba(accent, 0.35);
+    ctx.shadowBlur = 28;
+    ctx.fillStyle = 'rgba(3, 12, 8, 0.93)';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+    ctx.restore();
+
+    // Subtle radar/codec grid inside terminal
+    ctx.save();
+    ctx.strokeStyle = rgba(accent, 0.08);
+    ctx.lineWidth = 1;
+    for (let gx = cardX + 24; gx < cardX + cardW; gx += 28) {
+      ctx.beginPath(); ctx.moveTo(gx, cardY); ctx.lineTo(gx, cardY + cardH); ctx.stroke();
+    }
+    for (let gy = cardY + 24; gy < cardY + cardH; gy += 28) {
+      ctx.beginPath(); ctx.moveTo(cardX, gy); ctx.lineTo(cardX + cardW, gy); ctx.stroke();
+    }
+    ctx.restore();
+
+    // Crisp outer border
+    ctx.strokeStyle = readableAccent;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+    // Top Codec Header Bar: FREQ 140.85 // CODEC + Live Bass Signal Bars
+    const hdrH = 42;
+    ctx.fillStyle = rgba(accent, 0.20);
+    ctx.fillRect(cardX, cardY, cardW, hdrH);
+    ctx.fillStyle = readableAccent;
+    ctx.fillRect(cardX, cardY + hdrH, cardW, 2);
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = readableAccent;
+    ctx.font = `800 ${Math.round(18 * ts)}px 'Space Mono', monospace`;
+    ctx.fillText(`CODEC // FREQ 140.${config.gameYear ? String(config.gameYear).slice(-2) : '85'}`, cardX + 20, cardY + hdrH / 2 + 1);
+
+    // Audio-reactive signal bars top-right
+    const sigX = cardX + cardW - 96;
+    const sigBaseY = cardY + hdrH - 9;
+    const sigLevel = Math.max(1, Math.min(8, Math.round(2 + (bands.bass || 0.35) * 6)));
+    for (let b = 0; b < 8; b++) {
+      const bh = 6 + b * 2.6;
+      ctx.fillStyle = b < sigLevel ? readableAccent : rgba(accent, 0.22);
+      ctx.fillRect(sigX + b * 10, sigBaseY - bh, 6, bh);
+    }
+
+    // Optional right CAM-01 gameplay feed
+    const bodyY = cardY + hdrH + 16;
+    const gpW = config.gameplayW || 225;
+    const gpH = Math.max(82, cardY + cardH - bodyY - 20);
+    const gpX = cardX + cardW - gpW - 20;
+    const hasGP = drawGameplayInRect(gpX, bodyY, gpW, gpH, 4);
+
+    // Terminal text readout
+    const textX = cardX + 22;
+    const textMaxW = (hasGP ? gpX - 20 : cardX + cardW - 22) - textX;
+    let textY = bodyY + 2;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    const gameSz = Math.round(21 * ts);
+    ctx.fillStyle = readableAccent;
+    ctx.font = `800 ${gameSz}px 'Space Mono', monospace`;
+    const gStr = `> SRC: ${(config.gameName || 'UNKNOWN').toUpperCase()}${config.gameYear ? ` [${config.gameYear}]` : ''}`;
+    textY = wrapText(ctx, gStr, textX, textY, textMaxW, Math.round(gameSz * 1.24)) + 8;
+
+    const titleSz = Math.round(37 * ts);
+    ctx.save();
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = fontColor;
+    ctx.font = `900 ${titleSz}px 'Space Mono', monospace`;
+    textY = wrapText(ctx, config.trackTitle, textX, textY, textMaxW, Math.round(titleSz * 1.16)) + 8;
+    ctx.restore();
+
+    const artistSz = Math.round(24 * ts);
+    ctx.fillStyle = rgba(fontColor, 0.90);
+    ctx.font = `700 ${artistSz}px 'Space Mono', monospace`;
+    const cursor = (inThumbRender || Math.floor(time * 2.5) % 2 === 0) ? '_' : '';
+    wrapText(ctx, `> BY: ${config.artist || 'VGM'}${cursor}`, textX, textY, textMaxW, Math.round(artistSz * 1.2));
   }
 
   // ══════════════════════════════════════════
@@ -1705,10 +4758,10 @@ export function createRenderer(canvas) {
   // ── Beat-realistic Circular EQ state (persists between frames, zero GC) ──
   const NUM_BARS_EQ = 120;
   const HALF_BARS_EQ = NUM_BARS_EQ / 2;
-  const peakDots = Array.from({ length: NUM_BARS_EQ }, () => ({ height: 0, vel: 0 }));
+  let peakDots = Array.from({ length: NUM_BARS_EQ }, () => ({ height: 0, vel: 0 }));
   const eqRaw = new Float32Array(HALF_BARS_EQ);
   const eqSpatial = new Float32Array(HALF_BARS_EQ);
-  const eqLevels = new Float32Array(HALF_BARS_EQ);
+  let eqLevels = new Float32Array(HALF_BARS_EQ);
   let eqBassEma = 0;
   let eqKickPunch = 0;
 
@@ -1799,10 +4852,489 @@ export function createRenderer(canvas) {
   function drawCircularEQ() {
     if (!config.showEqualizer) return;
     const style = config.equalizerStyle || 'bars';
-    updateEqSpectrum();
+    if (!inThumbRender) updateEqSpectrum();
+    if (isSquareCartridgeStyle(config.discStyle || 'vinyl')) {
+      drawSquareCartridgeEQ(style);
+      return;
+    }
     if (style === 'oscilloscope') drawOscilloscopeRing();
     else if (style === 'wave') drawCircularEQWave();
+    else if (style === 'led-blocks') drawCircularEQLedBlocks();
+    else if (style === 'mirror') drawCircularEQMirror();
+    else if (style === 'dots') drawCircularEQDots();
     else drawCircularEQBars();
+  }
+
+  // ── Perimeter sampler for beveled square cartridges (Floppy 3.5" & MiniDisc) ──
+  function sampleCartridgePerimeter(t, half, chamfer) {
+    const h = half;
+    const ch = chamfer;
+    const segs = [
+      { x0: -h, y0: -h, x1: h - ch, y1: -h, nx: 0, ny: -1, len: 2 * h - ch },
+      { x0: h - ch, y0: -h, x1: h, y1: -h + ch, nx: Math.SQRT1_2, ny: -Math.SQRT1_2, len: ch * Math.SQRT2 },
+      { x0: h, y0: -h + ch, x1: h, y1: h, nx: 1, ny: 0, len: 2 * h - ch },
+      { x0: h, y0: h, x1: -h, y1: h, nx: 0, ny: 1, len: 2 * h },
+      { x0: -h, y0: h, x1: -h, y1: -h, nx: -1, ny: 0, len: 2 * h },
+    ];
+    let total = 0;
+    for (let i = 0; i < segs.length; i++) total += segs[i].len;
+    let d = (((t % 1) + 1) % 1) * total;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (d <= s.len || i === segs.length - 1) {
+        const f = s.len > 0 ? Math.min(1, d / s.len) : 0;
+        return {
+          x: s.x0 + (s.x1 - s.x0) * f,
+          y: s.y0 + (s.y1 - s.y0) * f,
+          nx: s.nx,
+          ny: s.ny,
+        };
+      }
+      d -= s.len;
+    }
+    return { x: -h, y: -h, nx: 0, ny: -1 };
+  }
+
+  // ── Equalizer automatically shaped to the beveled square contour of Floppy / MiniDisc ──
+  function drawSquareCartridgeEQ(style) {
+    const discStyle = config.discStyle || 'floppy';
+    const vinylR = config.vinylRadius || VINYL_RADIUS;
+    const introScale = config.vinylIntro
+      ? easeOutBack(Math.min(introProgress / 0.8, 1))
+      : 0.88 + 0.12 * easeOutBack(Math.min(introProgress, 1));
+    const motion = getCartridgeMotion();
+    const half = vinylR * 0.96;
+    const chamfer = vinylR * (discStyle === 'minidisc' ? 0.21 : 0.16);
+    const pad = 12 + eqKickPunch * 12;
+    const accent = config.accentColor || '#38bdf8';
+    const sec = config.secondaryColor || '#facc15';
+    const frameScale = Math.min(Math.max(dt * 60, 0.25), 2.5);
+    // Gentle traveling spectrum wave around the upright square border (no ugly spinning circle!)
+    const phaseShift = config.eqRotate !== false ? ((rotation * 0.16) % 1 + 1) % 1 : 0;
+
+    ctx.save();
+    ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    ctx.scale(introScale, introScale);
+    ctx.translate(0, motion.floatY);
+    ctx.rotate(motion.tilt);
+    ctx.scale(motion.breath, motion.breath);
+
+    if (style === 'led-blocks') {
+      const numCols = 64;
+      const maxSegments = 9;
+      const segH = 8;
+      const segGap = 4;
+      const segW = 7;
+      for (let i = 0; i < numCols; i++) {
+        const pt = sampleCartridgePerimeter(i / numCols, half, chamfer);
+        const shiftIdx = (i + Math.floor(phaseShift * numCols)) % numCols;
+        const mirrorI = shiftIdx < numCols / 2 ? shiftIdx * 2 : (numCols - 1 - shiftIdx) * 2;
+        const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+        const lit = Math.round(val * maxSegments);
+        if (lit <= 0) continue;
+
+        const angle = Math.atan2(pt.ny, pt.nx);
+        ctx.save();
+        ctx.translate(pt.x + pt.nx * pad, pt.y + pt.ny * pad);
+        ctx.rotate(angle);
+        for (let s = 0; s < lit; s++) {
+          const x0 = s * (segH + segGap);
+          const ratio = s / (maxSegments - 1);
+          ctx.fillStyle = ratio > 0.78
+            ? '#ffffff'
+            : ratio > 0.45
+              ? rgba(sec, 0.92)
+              : rgba(accent, 0.88);
+          ctx.fillRect(x0, -segW / 2, segH, segW);
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (style === 'mirror') {
+      const count = 64;
+      const maxOut = 104;
+      for (let i = 0; i < count; i++) {
+        const pt = sampleCartridgePerimeter(i / count, half, chamfer);
+        const shiftIdx = (i + Math.floor(phaseShift * count)) % count;
+        const mirrorI = shiftIdx < count / 2 ? shiftIdx * 2 : (count - 1 - shiftIdx) * 2;
+        const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+        if (val < 0.03) continue;
+
+        const bx = pt.x + pt.nx * pad;
+        const by = pt.y + pt.ny * pad;
+        const ox = pt.x + pt.nx * (pad + val * maxOut);
+        const oy = pt.y + pt.ny * (pad + val * maxOut);
+        const mx = pt.x + pt.nx * (pad + val * maxOut * 0.48);
+        const my = pt.y + pt.ny * (pad + val * maxOut * 0.48);
+
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(ox, oy);
+        ctx.strokeStyle = val > 0.75 ? 'rgba(255,255,255,0.95)' : rgba(accent, 0.88);
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(pt.x + pt.nx * (pad * 0.45), pt.y + pt.ny * (pad * 0.45));
+        ctx.lineTo(mx, my);
+        ctx.strokeStyle = rgba(sec, 0.52 + val * 0.35);
+        ctx.lineWidth = 9;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (style === 'dots') {
+      const count = 64;
+      const maxOut = 96;
+      const pts = [];
+      for (let i = 0; i < count; i++) {
+        const pt = sampleCartridgePerimeter(i / count, half, chamfer);
+        const shiftIdx = (i + Math.floor(phaseShift * count)) % count;
+        const mirrorI = shiftIdx < count / 2 ? shiftIdx * 2 : (count - 1 - shiftIdx) * 2;
+        const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+        pts.push({
+          x: pt.x + pt.nx * (pad + 4 + val * maxOut),
+          y: pt.y + pt.ny * (pad + 4 + val * maxOut),
+          val,
+        });
+      }
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        if (i === 0) ctx.moveTo(pts[i].x, pts[i].y);
+        else ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = rgba(accent, 0.4);
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      for (let i = 0; i < count; i++) {
+        const p = pts[i];
+        const dotR = 2.8 + p.val * 6;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, dotR * 2.3, 0, Math.PI * 2);
+        ctx.fillStyle = i % 2 === 0 ? rgba(accent, 0.16 + p.val * 0.24) : rgba(sec, 0.16 + p.val * 0.24);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, dotR, 0, Math.PI * 2);
+        ctx.fillStyle = p.val > 0.65 ? '#ffffff' : (i % 2 === 0 ? accent : sec);
+        ctx.fill();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (style === 'wave') {
+      const N = 80;
+      const maxWaveH = 108;
+      const pts = new Array(N);
+      for (let i = 0; i < N; i++) {
+        const pt = sampleCartridgePerimeter(i / N, half, chamfer);
+        const shiftIdx = (i + Math.floor(phaseShift * N)) % N;
+        const mirrorI = shiftIdx < N / 2
+          ? Math.floor((shiftIdx / (N / 2)) * (HALF_BARS_EQ - 1))
+          : Math.floor(((N - 1 - shiftIdx) / (N / 2)) * (HALF_BARS_EQ - 1));
+        const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+        const out = pad + val * maxWaveH;
+        pts[i] = { x: pt.x + pt.nx * out, y: pt.y + pt.ny * out };
+      }
+
+      const traceWave = () => {
+        ctx.beginPath();
+        for (let i = 0; i < N; i++) {
+          const p0 = pts[i];
+          const p1 = pts[(i + 1) % N];
+          const mx = (p0.x + p1.x) * 0.5;
+          const my = (p0.y + p1.y) * 0.5;
+          if (i === 0) {
+            const prev = pts[N - 1];
+            ctx.moveTo((prev.x + p0.x) * 0.5, (prev.y + p0.y) * 0.5);
+          }
+          ctx.quadraticCurveTo(p0.x, p0.y, mx, my);
+        }
+        ctx.closePath();
+      };
+
+      // Glowing outer aura clipped outside the chamfered square cartridge
+      ctx.save();
+      traceWave();
+      ctx.moveTo(-half, -half);
+      ctx.lineTo(half - chamfer, -half);
+      ctx.lineTo(half, -half + chamfer);
+      ctx.lineTo(half, half);
+      ctx.lineTo(-half, half);
+      ctx.closePath();
+      const fillGrad = ctx.createRadialGradient(0, 0, half * 0.85, 0, 0, half + pad + maxWaveH);
+      fillGrad.addColorStop(0, rgba(accent, 0.34 + eqKickPunch * 0.16));
+      fillGrad.addColorStop(0.6, rgba(accent, 0.14));
+      fillGrad.addColorStop(1, rgba(accent, 0.02));
+      ctx.fillStyle = fillGrad;
+      ctx.fill('evenodd');
+      ctx.restore();
+
+      traceWave();
+      ctx.strokeStyle = rgba(accent, 0.28 + eqKickPunch * 0.24);
+      ctx.lineWidth = 13 + eqKickPunch * 5;
+      ctx.stroke();
+
+      traceWave();
+      ctx.strokeStyle = rgba(accent, 0.92);
+      ctx.lineWidth = 3.8;
+      ctx.stroke();
+
+      if (eqKickPunch > 0.08 || bands.bass > 0.35) {
+        traceWave();
+        ctx.strokeStyle = `rgba(255,255,255,${Math.min(0.85, 0.25 + eqKickPunch * 0.65)})`;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (style === 'oscilloscope') {
+      const totalLen = timeDomainData.length;
+      const numPoints = Math.min(180, totalLen);
+      const step = totalLen / numPoints;
+      const maxOffset = 75 * (0.75 + (config.eqPunch ?? 1.0) * 0.35);
+      const energy = bands.bass * 0.7 + bands.mid * 0.2 + bands.treble * 0.1;
+
+      const traceOsc = () => {
+        ctx.beginPath();
+        for (let i = 0; i <= numPoints; i++) {
+          const idx = Math.floor((i % numPoints) * step);
+          const pt = sampleCartridgePerimeter(((i / numPoints) + phaseShift) % 1, half, chamfer);
+          const sample = timeDomainData[idx] ?? 0.5;
+          const offset = pad + 18 + (sample - 0.5) * 2 * maxOffset * (1 + energy * 0.5 + eqKickPunch * 0.45);
+          const x = pt.x + pt.nx * offset;
+          const y = pt.y + pt.ny * offset;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+      };
+
+      traceOsc();
+      ctx.strokeStyle = rgba(accent, 0.18 + energy * 0.16 + eqKickPunch * 0.15);
+      ctx.lineWidth = 13;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      traceOsc();
+      ctx.strokeStyle = rgba(accent, 0.9 + energy * 0.1);
+      ctx.lineWidth = 2.8;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      ctx.restore();
+      return;
+    }
+
+    // Default: 'bars' — crisp square-contour frequency bars + gravity peak dots
+    const maxBarH = 106;
+    const barWidth = 4.2;
+    for (let i = 0; i < NUM_BARS_EQ; i++) {
+      const pt = sampleCartridgePerimeter(i / NUM_BARS_EQ, half, chamfer);
+      const shiftIdx = (i + Math.floor(phaseShift * NUM_BARS_EQ)) % NUM_BARS_EQ;
+      const mirrorI = shiftIdx < HALF_BARS_EQ ? shiftIdx : NUM_BARS_EQ - 1 - shiftIdx;
+      const value = eqLevels[mirrorI] || 0;
+      const barH = value * maxBarH;
+
+      const peak = peakDots[i];
+      if (!inThumbRender) {
+        if (barH > peak.height) {
+          peak.height = barH;
+          peak.vel = 0;
+        } else {
+          peak.vel += 0.22 * frameScale;
+          peak.height = Math.max(0, peak.height - peak.vel * frameScale);
+        }
+      }
+
+      if (barH < 2 && peak.height < 2) continue;
+
+      const x1 = pt.x + pt.nx * pad;
+      const y1 = pt.y + pt.ny * pad;
+      const x2 = pt.x + pt.nx * (pad + barH);
+      const y2 = pt.y + pt.ny * (pad + barH);
+
+      if (barH >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.strokeStyle = rgba(accent, 0.08 + value * 0.26);
+        ctx.lineWidth = barWidth + 9;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.strokeStyle = value > 0.72
+          ? 'rgba(255,255,255,0.92)'
+          : rgba(accent, 0.75 + value * 0.25);
+        ctx.lineWidth = barWidth;
+        ctx.stroke();
+      }
+
+      if (peak.height > 3) {
+        const px = pt.x + pt.nx * (pad + peak.height);
+        const py = pt.y + pt.ny * (pad + peak.height);
+        ctx.beginPath();
+        ctx.arc(px, py, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(accent, 0.95);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ── Style 4: Retro 8-Bit Stacked LED VU-Meter Blocks ──
+  function drawCircularEQLedBlocks() {
+    const vinylR = config.vinylRadius || VINYL_RADIUS;
+    const kickBounce = eqKickPunch * 12;
+    const innerR = vinylR + 10 + kickBounce;
+    const numCols = 60;
+    const maxSegments = 10;
+    const segH = 9;
+    const segGap = 4;
+    const segW = 6.5;
+    const accent = config.accentColor || '#a78bfa';
+    const sec = config.secondaryColor || '#facc15';
+
+    ctx.save();
+    ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    if (config.eqRotate !== false) ctx.rotate(rotation);
+
+    for (let i = 0; i < numCols; i++) {
+      const angle = (i / numCols) * Math.PI * 2 - Math.PI / 2;
+      const mirrorI = i < numCols / 2 ? i * 2 : (numCols - 1 - i) * 2;
+      const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+      const lit = Math.round(val * maxSegments);
+      if (lit <= 0) continue;
+
+      ctx.save();
+      ctx.rotate(angle);
+      for (let s = 0; s < lit; s++) {
+        const y0 = innerR + s * (segH + segGap);
+        const ratio = s / (maxSegments - 1);
+        ctx.fillStyle = ratio > 0.78
+          ? '#ffffff'
+          : ratio > 0.45
+            ? rgba(sec, 0.92)
+            : rgba(accent, 0.88);
+        ctx.fillRect(y0, -segW / 2, segH, segW);
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ── Style 5: Dual-Layer Vibrant Mirror Bars (outer accent + inner secondary glow) ──
+  function drawCircularEQMirror() {
+    const vinylR = config.vinylRadius || VINYL_RADIUS;
+    const kickBounce = eqKickPunch * 14;
+    const baseR = vinylR + 14 + kickBounce;
+    const maxOut = 124;
+    const maxIn  = 42;
+    const accent = config.accentColor || '#a78bfa';
+    const sec = config.secondaryColor || '#f472b6';
+
+    ctx.save();
+    ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    if (config.eqRotate !== false) ctx.rotate(rotation);
+
+    for (let i = 0; i < NUM_BARS_EQ; i += 2) {
+      const angle = (i / NUM_BARS_EQ) * Math.PI * 2 - Math.PI / 2;
+      const mirrorI = i < HALF_BARS_EQ ? i : NUM_BARS_EQ - 1 - i;
+      const val = eqLevels[mirrorI] || 0;
+      if (val < 0.03) continue;
+
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const outR = baseR + val * maxOut;
+      const inR  = Math.max(vinylR + 4, baseR - val * maxIn);
+
+      // Outer primary bar
+      ctx.beginPath();
+      ctx.moveTo(cosA * baseR, sinA * baseR);
+      ctx.lineTo(cosA * outR, sinA * outR);
+      ctx.strokeStyle = val > 0.75 ? 'rgba(255,255,255,0.95)' : rgba(accent, 0.85);
+      ctx.lineWidth = 4.6;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      // Secondary counter-pulse glow bar
+      ctx.beginPath();
+      ctx.moveTo(cosA * inR, sinA * inR);
+      ctx.lineTo(cosA * (baseR + val * maxOut * 0.45), sinA * (baseR + val * maxOut * 0.45));
+      ctx.strokeStyle = rgba(sec, 0.52 + val * 0.35);
+      ctx.lineWidth = 9;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ── Style 6: Cosmic Constellation Orbs & Filaments ──
+  function drawCircularEQDots() {
+    const vinylR = config.vinylRadius || VINYL_RADIUS;
+    const kickBounce = eqKickPunch * 12;
+    const baseR = vinylR + 18 + kickBounce;
+    const maxR = 118;
+    const accent = config.accentColor || '#a78bfa';
+    const sec = config.secondaryColor || '#38bdf8';
+    const count = 60;
+
+    ctx.save();
+    ctx.translate(config.vinylX ?? CX, config.vinylY ?? CY_VINYL);
+    if (config.eqRotate !== false) ctx.rotate(rotation * 0.8);
+
+    const pts = [];
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2 - Math.PI / 2;
+      const mirrorI = i < count / 2 ? i * 2 : (count - 1 - i) * 2;
+      const val = eqLevels[Math.min(HALF_BARS_EQ - 1, mirrorI)] || 0;
+      const rad = baseR + val * maxR;
+      pts.push({ x: Math.cos(angle) * rad, y: Math.sin(angle) * rad, val });
+    }
+
+    // Fine glowing constellation web connecting neighboring orbs
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = rgba(accent, 0.38);
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Glowing audio-reactive orbs
+    for (let i = 0; i < count; i++) {
+      const p = pts[i];
+      const dotR = 2.8 + p.val * 6.5;
+      // Halo
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, dotR * 2.4, 0, Math.PI * 2);
+      ctx.fillStyle = i % 2 === 0 ? rgba(accent, 0.16 + p.val * 0.24) : rgba(sec, 0.16 + p.val * 0.24);
+      ctx.fill();
+      // Core star
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = p.val > 0.65 ? '#ffffff' : (i % 2 === 0 ? accent : sec);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   // ── Style 1: Circular bars with beat punch & gravity peak dots ──
@@ -1824,14 +5356,16 @@ export function createRenderer(canvas) {
       const value = eqLevels[mirrorI] || 0;
       const barH = value * maxBarH;
 
-      // Update peak dot with gravity (framerate-independent)
+      // Update peak dot with gravity (framerate-independent; frozen in thumbnail mode)
       const peak = peakDots[i];
-      if (barH > peak.height) {
-        peak.height = barH;
-        peak.vel = 0;
-      } else {
-        peak.vel += 0.22 * frameScale;
-        peak.height = Math.max(0, peak.height - peak.vel * frameScale);
+      if (!inThumbRender) {
+        if (barH > peak.height) {
+          peak.height = barH;
+          peak.vel = 0;
+        } else {
+          peak.vel += 0.22 * frameScale;
+          peak.height = Math.max(0, peak.height - peak.vel * frameScale);
+        }
       }
 
       if (barH < 2 && peak.height < 2) continue;
@@ -3094,7 +6628,96 @@ export function createRenderer(canvas) {
 
   function setOnFrame(fn) { onFrameCallback = fn; }
 
+  function getActiveThumbnailSnapshot(thumb) {
+    if (thumb.freezeMode === 'timestamp' && thumbAudioSnapshot) {
+      return thumbAudioSnapshot;
+    }
+    const key = `${thumb.eqIntensity ?? 0.85}|${thumb.eqSeed ?? 1}`;
+    if (!thumbSimSnapshot || thumbSimCacheKey !== key) {
+      thumbSimSnapshot = buildSimulatedSpectrum(thumb.eqIntensity ?? 0.85, thumb.eqSeed ?? 1);
+      thumbSimCacheKey = key;
+    }
+    return thumbSimSnapshot;
+  }
+
+  function drawThumbnailComposite(configOverride = null) {
+    const savedConfig = config;
+    const savedRotation = rotation;
+    const savedIsPlaying = isPlaying;
+    const savedBands = bands;
+    const savedEqLevels = eqLevels;
+    const savedPeakDots = peakDots;
+    const savedTimeDomainData = timeDomainData;
+    const savedEqKickPunch = eqKickPunch;
+    const savedIntroProgress = introProgress;
+    const savedCardProgress = cardProgress;
+
+    const activeCfg = configOverride || config;
+    const thumb = mergeThumbnailConfig(activeCfg.thumbnail);
+    const snap = getActiveThumbnailSnapshot(thumb);
+
+    try {
+      inThumbRender = true;
+      isPlaying = false;
+      rotation = ((Number(thumb.discAngle) || 0) * Math.PI) / 180;
+      bands = snap.bands;
+      eqLevels = snap.eqLevels;
+      peakDots = snap.peakDots;
+      timeDomainData = snap.timeDomainData;
+      eqKickPunch = snap.eqKickPunch;
+      introProgress = 1;
+      cardProgress = 1;
+
+      const vinylOffsetY = Number(thumb.vinylOffsetY) || 0;
+      config = vinylOffsetY !== 0
+        ? { ...activeCfg, vinylY: (activeCfg.vinylY ?? CY_VINYL) + vinylOffsetY }
+        : activeCfg;
+
+      ctx.fillStyle = '#06060c';
+      ctx.fillRect(0, 0, W, H);
+
+      drawBackground();
+      drawBlob();
+      drawCircularEQ();
+      drawVinyl();
+      drawParticles();
+      if (!thumb.hideCard) drawGlassCard();
+      drawRetroOverlay();
+      drawColorFilter();
+      drawVignette();
+      drawWatermark();
+      drawThumbnailLayers(ctx, activeCfg, thumbStickerImages, thumbStickerCache);
+    } catch (e) {
+      console.error('[Renderer] Thumbnail draw error:', e);
+    } finally {
+      inThumbRender = false;
+      config = savedConfig;
+      rotation = savedRotation;
+      isPlaying = savedIsPlaying;
+      bands = savedBands;
+      eqLevels = savedEqLevels;
+      peakDots = savedPeakDots;
+      timeDomainData = savedTimeDomainData;
+      eqKickPunch = savedEqKickPunch;
+      introProgress = savedIntroProgress;
+      cardProgress = savedCardProgress;
+    }
+  }
+
+  /**
+   * Synchronously renders a clean 1080×1920 thumbnail frame onto the canvas
+   * regardless of whether the editor is currently in thumbnail preview mode.
+   */
+  function renderThumbnailFrame(configOverride = null) {
+    drawThumbnailComposite(configOverride);
+  }
+
   function drawFrame() {
+    if (thumbnailMode && !offlineMode && !exportInterval) {
+      drawThumbnailComposite();
+      return;
+    }
+
     // Intro progress (vinyl zoom-in)
     if (startTime === null) startTime = time;
 
@@ -3332,6 +6955,11 @@ export function createRenderer(canvas) {
     setBrollMedia,
     setTtsSync,
     setTtsAudioElement,
+    setThumbnailMode,
+    setThumbnailAudioSnapshot,
+    setThumbnailStickers,
+    renderThumbnailFrame,
+    drawFrame,
     startFadeIn,
     startFadeOut,
     resetFade,

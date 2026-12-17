@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v1.6.2',
+    title: 'VGM Vinyl Creator v2.1.1',
     autoHideMenuBar: true,
   });
 
@@ -828,12 +828,21 @@ ipcMain.handle('shell:showInFolder', async (event, filePath) => {
   return { success: true };
 });
 
-// ─── IPC: Save thumbnail (PNG) ───
-ipcMain.handle('thumbnail:save', async (event, arrayBuffer) => {
+// ─── IPC: Save thumbnail (JPG / PNG) ───
+ipcMain.handle('thumbnail:save', async (event, payload) => {
+  // Backward-compatible: accept either raw ArrayBuffer or { arrayBuffer, defaultName, format }
+  const isObj = payload && typeof payload === 'object' && !(payload instanceof ArrayBuffer) && !ArrayBuffer.isView(payload);
+  const arrayBuffer = isObj ? payload.arrayBuffer : payload;
+  const format = isObj && payload.format === 'jpg' ? 'jpg' : 'png';
+  const defaultName = (isObj && payload.defaultName) ? payload.defaultName : `vgm-thumbnail.${format}`;
+  const filters = format === 'jpg'
+    ? [{ name: 'JPEG Image', extensions: ['jpg', 'jpeg'] }, { name: 'All Files', extensions: ['*'] }]
+    : [{ name: 'PNG Image', extensions: ['png'] }, { name: 'All Files', extensions: ['*'] }];
+
   const result = await dialog.showSaveDialog(mainWindow, {
-    title: 'Save Thumbnail',
-    defaultPath: 'vgm-thumbnail.png',
-    filters: [{ name: 'PNG Image', extensions: ['png'] }],
+    title: 'Exporter la miniature',
+    defaultPath: defaultName,
+    filters,
   });
   if (result.canceled || !result.filePath) return { success: false };
   try {
@@ -861,10 +870,10 @@ ipcMain.handle('metadata:save', async (event, content, defaultName) => {
 });
 
 // ─── IPC: Save project (.json) ───
-ipcMain.handle('project:save', async (event, projectData) => {
+ipcMain.handle('project:save', async (event, projectData, defaultName) => {
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Save Project',
-    defaultPath: 'vgm-project.json',
+    defaultPath: defaultName || 'vgm-project.json',
     filters: [{ name: 'VGM Project', extensions: ['json'] }],
   });
   if (!result.filePath) return { success: false, error: 'Cancelled' };

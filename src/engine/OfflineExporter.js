@@ -8,6 +8,7 @@
 
 import { createOfflineAudioFFT } from './OfflineAudioFFT';
 import { getEffectiveExportDuration } from './timelineUtils';
+import { buildProjectBaseName } from './thumbnailUtils';
 
 function blobToArrayBufferSafe(blob) {
   // FileReader is rock-solid in Electron 28 (avoids blob.arrayBuffer instability)
@@ -107,7 +108,7 @@ export function createOfflineExporter() {
 
     try {
       // 1. Ask user for destination BEFORE heavy work (unless batch provided outputPath)
-      const defaultName = `vgm-vinyl-export.${format}`;
+      const defaultName = `${buildProjectBaseName(config)}.${format}`;
       const outputPath = presetOutputPath || await window.electronAPI.saveExportDialog(defaultName, format);
       if (!outputPath) {
         active = false;
