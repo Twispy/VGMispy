@@ -5876,15 +5876,7 @@ export function createRenderer(canvas) {
     const fontColor = config.fontColor || '#ffffff';
 
     if (elapsed > hookDuration) return;
-
-    const activePhases = ['hooktext', 'gamename', 'nostalgia'].filter(p => {
-      if (p === 'hooktext') return config.showHookText !== false;
-      if (p === 'gamename') return config.showHookGameName !== false;
-      if (p === 'nostalgia') return config.showHookNostalgia !== false;
-      return false;
-    });
-
-    if (activePhases.length === 0) return;
+    if (config.showHookText === false) return;
 
     // Top-weighted readability veil so vinyl, background & equalizer stay vivid from frame 0
     const maxAlpha = config.hookOverlayOpacity ?? 0.35;
@@ -5902,16 +5894,8 @@ export function createRenderer(canvas) {
       ctx.fillRect(0, 0, W, H);
     }
 
-    // Divide time equally among active phases
-    const phaseTime = hookDuration / activePhases.length;
-    const currentPhaseIdx = Math.min(Math.floor(elapsed / phaseTime), activePhases.length - 1);
-    const currentPhase = activePhases[currentPhaseIdx];
-    const phaseElapsed = elapsed - currentPhaseIdx * phaseTime;
-    const phaseProgress = Math.min(phaseElapsed / phaseTime, 1);
-
-    if (currentPhase === 'hooktext') drawHookPhaseText(font, fontColor, phaseProgress);
-    else if (currentPhase === 'gamename') drawHookPhaseGameName(font, fontColor, phaseProgress);
-    else if (currentPhase === 'nostalgia') drawHookPhaseNostalgia(font, fontColor, phaseProgress);
+    const progress = Math.min(elapsed / hookDuration, 1);
+    drawHookPhaseText(font, fontColor, progress, elapsed, hookDuration);
 
     ctx.restore();
   }
@@ -6328,9 +6312,12 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  function drawHookPhaseText(font, fontColor, progress) {
+  function drawHookPhaseText(font, fontColor, progress, elapsed = 0, hookDuration = 5) {
     const hookText = config.hookText || "You forgot this masterpiece...";
     const fontSize = config.hookTextFontSize ?? 58;
+    const animStyle = config.hookAnimStyle || 'typewriter';
+    const accent = config.accentColor || '#a78bfa';
+    const readableAccent = ensureReadableAccent(accent);
     const lineHeight = fontSize * 1.28;
     const maxWidth = W - 110; // crisp mobile safe margins
 
@@ -6340,31 +6327,197 @@ export function createRenderer(canvas) {
     ctx.lineJoin = 'round';
     ctx.miterLimit = 2;
 
-    // Pre-compute wrapped lines from full text
-    const words = hookText.split(' ');
+    // Pre-compute wrapped lines from full text (respects explicit \n breaks)
     const wrappedLines = [];
-    let currentLine = '';
-    for (const word of words) {
-      const test = currentLine ? `${currentLine} ${word}` : word;
-      if (ctx.measureText(test).width > maxWidth && currentLine) {
-        wrappedLines.push(currentLine);
-        currentLine = word;
-      } else {
-        currentLine = test;
+    for (const para of String(hookText).split('\n')) {
+      const words = para.split(/\s+/).filter(Boolean);
+      if (words.length === 0) continue;
+      let currentLine = '';
+      for (const word of words) {
+        const test = currentLine ? `${currentLine} ${word}` : word;
+        if (ctx.measureText(test).width > maxWidth && currentLine) {
+          wrappedLines.push(currentLine);
+          currentLine = word;
+        } else {
+          currentLine = test;
+        }
       }
+      if (currentLine) wrappedLines.push(currentLine);
     }
-    if (currentLine) wrappedLines.push(currentLine);
+    if (wrappedLines.length === 0) return;
 
-    const totalChars = hookText.length;
-    const charsToShow = Math.floor(progress * totalChars * 1.45);
-    const visibleChars = Math.min(charsToShow, totalChars);
-
-    // Upper-third mobile positioning (default Y = 0.22) + subtle pop-in
     const totalHeight = wrappedLines.length * lineHeight;
     const anchorY = H * (config.hookPositionY ?? 0.22);
     const startY = anchorY - totalHeight / 2 + lineHeight / 2;
     const textFade = progress > 0.86 ? Math.max(0, 1 - (progress - 0.86) / 0.14) : 1;
     const strokeW = Math.max(8, Math.round(fontSize * 0.20));
+
+    // ── STYLE 2: POP MOT-À-MOT (CapCut kinetic word pop + accent highlight) ──
+    if (animStyle === 'pop') {
+      const lineWords = wrappedLines.map(l => l.split(' '));
+      const totalWords = lineWords.reduce((s, arr) => s + arr.length, 0);
+      const revealDur = Math.min(hookDuration * 0.56, Math.max(0.85, totalWords * 0.17));
+      const spaceW = ctx.measureText(' ').width;
+
+      let wordIdx = 0;
+      const activeWordIdx = Math.min(totalWords - 1, Math.floor((elapsed / Math.max(0.01, revealDur)) * totalWords));
+      const highlightActive = elapsed < revealDur + 0.35;
+
+      for (let li = 0; li < lineWords.length; li++) {
+        const words = lineWords[li];
+        const lineY = startY + li * lineHeight;
+        const widths = words.map(w => ctx.measureText(w).width);
+        const totalLineW = widths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, words.length - 1);
+        let curX = CX - totalLineW / 2;
+
+        for (let wi = 0; wi < words.length; wi++) {
+          const w = words[wi];
+          const ww = widths[wi];
+          const wStart = (wordIdx / Math.max(1, totalWords)) * revealDur;
+          const localElapsed = elapsed - wStart;
+
+          if (localElapsed >= 0) {
+            const lp = Math.min(1, localElapsed / 0.18);
+            const popScale = 0.55 + 0.45 * easeOutBack(lp);
+            const liftY = (1 - easeOutCubic(lp)) * 18;
+            const isActive = highlightActive && wordIdx === activeWordIdx;
+
+            ctx.save();
+            ctx.globalAlpha = textFade * Math.min(1, lp * 2.2);
+            ctx.translate(curX + ww / 2, lineY + liftY);
+            ctx.scale(popScale * (isActive ? 1.06 : 1), popScale * (isActive ? 1.06 : 1));
+            ctx.shadowColor = isActive ? accent : 'rgba(0,0,0,0.92)';
+            ctx.shadowBlur = isActive ? 22 : 16;
+            ctx.shadowOffsetY = isActive ? 2 : 5;
+            ctx.strokeStyle = 'rgba(0,0,0,0.96)';
+            ctx.lineWidth = strokeW;
+            ctx.strokeText(w, 0, 0);
+            ctx.shadowBlur = isActive ? 14 : 0;
+            ctx.shadowOffsetY = 0;
+            ctx.fillStyle = isActive ? readableAccent : fontColor;
+            ctx.fillText(w, 0, 0);
+            ctx.restore();
+          }
+
+          curX += ww + spaceW;
+          wordIdx++;
+        }
+      }
+      ctx.globalAlpha = 1;
+      return;
+    }
+
+    // ── STYLE 3: IMPACT SLAM (instant punch zoom-in + accent shockwave) ──
+    if (animStyle === 'slam') {
+      const slamP = Math.min(1, elapsed / 0.24);
+      let scale = 1 + Math.pow(1 - slamP, 2.4) * 0.65;
+      if (elapsed > 0.24 && elapsed < 0.44) {
+        const rb = (elapsed - 0.24) / 0.20;
+        scale += Math.sin(rb * Math.PI) * 0.045;
+      }
+      const shakeAmt = (elapsed >= 0.16 && elapsed < 0.36)
+        ? (1 - (elapsed - 0.16) / 0.20) * 9
+        : 0;
+      const shakeX = shakeAmt ? Math.sin(elapsed * 95) * shakeAmt : 0;
+      const shakeY = shakeAmt ? Math.cos(elapsed * 115) * shakeAmt * 0.6 : 0;
+
+      // Subtle expanding accent shockwave glow behind text on landing
+      if (elapsed >= 0.16 && elapsed < 0.62) {
+        const waveP = (elapsed - 0.16) / 0.46;
+        ctx.save();
+        ctx.globalAlpha = (1 - waveP) * 0.45 * textFade;
+        const glowR = 160 + waveP * 320;
+        const g = ctx.createRadialGradient(CX, anchorY, 10, CX, anchorY, glowR);
+        g.addColorStop(0, rgba(accent, 0.7));
+        g.addColorStop(0.55, rgba(accent, 0.18));
+        g.addColorStop(1, 'transparent');
+        ctx.fillStyle = g;
+        ctx.fillRect(CX - glowR, anchorY - glowR, glowR * 2, glowR * 2);
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = textFade * Math.min(1, slamP * 2.5);
+      ctx.translate(CX + shakeX, anchorY + shakeY);
+      ctx.scale(scale, scale);
+
+      const impactFlash = elapsed >= 0.18 && elapsed < 0.34 ? (1 - (elapsed - 0.18) / 0.16) : 0;
+      for (let i = 0; i < wrappedLines.length; i++) {
+        const relY = (startY + i * lineHeight) - anchorY;
+        ctx.shadowColor = impactFlash > 0 ? accent : 'rgba(0,0,0,0.92)';
+        ctx.shadowBlur = impactFlash > 0 ? 28 : 18;
+        ctx.shadowOffsetY = impactFlash > 0 ? 0 : 5;
+        ctx.strokeStyle = 'rgba(0,0,0,0.96)';
+        ctx.lineWidth = strokeW;
+        ctx.strokeText(wrappedLines[i], 0, relY);
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = impactFlash > 0.55 ? readableAccent : fontColor;
+        ctx.fillText(wrappedLines[i], 0, relY);
+      }
+      ctx.restore();
+      ctx.globalAlpha = 1;
+      return;
+    }
+
+    // ── STYLE 4: DÉCODAGE GLITCH (deterministic arcade/cyberpunk reveal) ──
+    if (animStyle === 'glitch') {
+      const decodeDur = Math.min(hookDuration * 0.42, 1.25);
+      const decodeP = Math.min(1, elapsed / Math.max(0.01, decodeDur));
+      const glyphs = '#/\\|[]<>_01=+*X';
+      const tick = Math.floor(elapsed * 22);
+      const flatLen = wrappedLines.reduce((s, l) => s + l.length, 0);
+      const settledCount = Math.floor(Math.pow(decodeP, 0.85) * flatLen);
+      const isDecoding = decodeP < 1;
+
+      let idxOffset = 0;
+      for (let i = 0; i < wrappedLines.length; i++) {
+        const line = wrappedLines[i];
+        const lineY = startY + i * lineHeight;
+        let out = '';
+        for (let c = 0; c < line.length; c++) {
+          const ch = line[c];
+          const globalIdx = idxOffset + c;
+          if (ch === ' ' || globalIdx < settledCount) {
+            out += ch;
+          } else {
+            out += glyphs[(tick * 31 + globalIdx * 17) % glyphs.length];
+          }
+        }
+        idxOffset += line.length;
+
+        ctx.save();
+        ctx.globalAlpha = textFade;
+        // Subtle RGB chromatic split during active decode
+        if (isDecoding) {
+          const jitter = Math.sin(tick * 3.7 + i) * 5;
+          ctx.fillStyle = rgba(accent, 0.55);
+          ctx.fillText(out, CX + 4 + jitter, lineY);
+          ctx.fillStyle = 'rgba(34, 211, 238, 0.45)';
+          ctx.fillText(out, CX - 4 - jitter, lineY);
+        }
+
+        ctx.shadowColor = isDecoding ? accent : 'rgba(0,0,0,0.92)';
+        ctx.shadowBlur = isDecoding ? 20 : 18;
+        ctx.shadowOffsetY = 5;
+        ctx.strokeStyle = 'rgba(0,0,0,0.96)';
+        ctx.lineWidth = strokeW;
+        ctx.strokeText(out, CX, lineY);
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+
+        ctx.fillStyle = fontColor;
+        ctx.fillText(out, CX, lineY);
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+      return;
+    }
+
+    // ── STYLE 1 (DEFAULT): MACHINE À ÉCRIRE (classic typewriter + blinking cursor) ──
+    const totalChars = wrappedLines.reduce((s, l) => s + l.length, 0);
+    const charsToShow = Math.floor(progress * totalChars * 1.55);
+    const visibleChars = Math.min(charsToShow, totalChars);
 
     let charsLeft = visibleChars;
     let lastLineIdx = 0;
@@ -6402,83 +6555,11 @@ export function createRenderer(canvas) {
       const cursorLineY = startY + lastLineIdx * lineHeight;
       const cursorX = CX + ctx.measureText(lastLineVisible).width / 2 + 6;
       ctx.globalAlpha = textFade;
-      ctx.fillStyle = config.accentColor || fontColor;
+      ctx.fillStyle = accent;
       ctx.fillRect(cursorX, cursorLineY - fontSize * 0.45, 4, fontSize * 0.9);
     }
 
     ctx.globalAlpha = 1;
-  }
-
-  function drawHookPhaseGameName(font, fontColor, progress) {
-    const gameName = config.gameName || 'GAME';
-    const posY = H * (config.hookPositionY ?? 0.22);
-    const glitchChars = '█▓░▒╔╗╚╝║═!@#$%&*?<>';
-    const settledRatio = Math.pow(progress, 0.6);
-
-    let displayText = '';
-    for (let i = 0; i < gameName.length; i++) {
-      if ((i / gameName.length) < settledRatio) displayText += gameName[i];
-      else displayText += glitchChars[Math.floor(Math.random() * glitchChars.length)];
-    }
-
-    const shakeX = progress < 0.5 ? (Math.random() - 0.5) * 10 * (1 - progress * 2) : 0;
-    const shakeY = progress < 0.5 ? (Math.random() - 0.5) * 6 * (1 - progress * 2) : 0;
-    const scale = 1 + (1 - progress) * 0.3;
-
-    ctx.save();
-    ctx.translate(CX + shakeX, posY + shakeY);
-    ctx.scale(scale, scale);
-    ctx.shadowColor = config.accentColor;
-    ctx.shadowBlur = 30 * (1 - progress);
-    ctx.fillStyle = fontColor;
-    ctx.font = `900 72px ${font}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(displayText.toUpperCase(), 0, 0);
-    ctx.shadowBlur = 0;
-    ctx.restore();
-
-    // Glitch lines
-    if (progress < 0.4) {
-      const intensity = (1 - progress / 0.4);
-      for (let i = 0; i < 3; i++) {
-        if (Math.random() > 0.5) continue;
-        const sy = Math.random() * H;
-        const sh = 3 + Math.random() * 20;
-        ctx.drawImage(canvas, 0, sy, W, sh, (Math.random() - 0.5) * 40 * intensity, sy, W, sh);
-      }
-    }
-
-    if (progress > 0.85) {
-      ctx.fillStyle = `rgba(6, 6, 12, ${(progress - 0.85) / 0.15 * 0.9})`;
-      ctx.fillRect(0, 0, W, H);
-    }
-  }
-
-  function drawHookPhaseNostalgia(font, fontColor, progress) {
-    const currentYear = new Date().getFullYear();
-    const gameYear = parseInt(config.gameYear) || currentYear;
-    const yearsAgo = currentYear - gameYear;
-    if (yearsAgo <= 0) return;
-    const posY = H * (config.hookPositionY ?? 0.22);
-
-    const displayNum = Math.min(Math.floor(progress * 3 * yearsAgo), yearsAgo);
-    const fadeIn = Math.min(progress * 3, 1);
-    ctx.globalAlpha = fadeIn;
-
-    ctx.fillStyle = rgba(fontColor, 0.5);
-    ctx.font = `500 28px ${font}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('Released', CX, posY - H * 0.05);
-
-    ctx.fillStyle = config.accentColor;
-    ctx.font = `900 120px ${font}`;
-    ctx.fillText(displayNum.toString(), CX, posY + H * 0.03);
-
-    ctx.fillStyle = rgba(fontColor, 0.5);
-    ctx.font = `500 28px ${font}`;
-    ctx.fillText('years ago', CX, posY + H * 0.10);
   }
 
   function drawHookTransition() {

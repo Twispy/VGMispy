@@ -1773,8 +1773,34 @@ export default function ControlPanel({
                 </div>
               )}
 
-              <Toggle accentColor={accent} label="🎮 Révélation du nom du jeu" value={config.showHookGameName !== false} onChange={v => set('showHookGameName', v)} />
-              <Toggle accentColor={accent} label="📅 Compteur nostalgie (« X years ago »)" value={config.showHookNostalgia !== false} onChange={v => set('showHookNostalgia', v)} />
+              <div>
+                <div style={labelStyle}>Animation du Hook</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+                  {[
+                    { k: 'typewriter', l: '⌨️ Machine à écrire' },
+                    { k: 'pop',        l: '💥 Pop mot-à-mot' },
+                    { k: 'slam',       l: '⚡ Impact Slam' },
+                    { k: 'glitch',     l: '👾 Décodage Glitch' },
+                  ].map(a => {
+                    const active = (config.hookAnimStyle || 'typewriter') === a.k;
+                    return (
+                      <button
+                        key={a.k}
+                        type="button"
+                        onClick={() => set('hookAnimStyle', a.k)}
+                        style={{
+                          padding: '6px 6px', borderRadius: 7, fontSize: 10.5, fontWeight: active ? 700 : 500, cursor: 'pointer',
+                          border: active ? `1px solid ${accent}` : '1px solid rgba(255,255,255,0.08)',
+                          background: active ? `${accent}20` : 'rgba(255,255,255,0.025)',
+                          color: active ? '#ffffff' : 'rgba(241,240,245,0.68)',
+                        }}
+                      >
+                        {a.l}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <Slider accentColor={accent} lbl="Taille du texte" value={config.hookTextFontSize ?? 58} min={24} max={96} step={2} suffix="px"
                 onChange={e => set('hookTextFontSize', parseInt(e.target.value))} />
             </>)}
@@ -1816,6 +1842,21 @@ export default function ControlPanel({
                 hint="Calage mot-à-mot exact via timestamps ElevenLabs"
               />
 
+              <Slider
+                accentColor={accent}
+                lbl="Volume de la voix"
+                value={Math.round((config.voiceVolume ?? 1.4) * 100)}
+                min={50} max={300} step={5} suffix="%"
+                onChange={e => set('voiceVolume', parseInt(e.target.value, 10) / 100)}
+              />
+              <Toggle
+                accentColor={accent}
+                label="Boost clarté voix (anti-saturation)"
+                value={config.voiceBoost !== false}
+                onChange={v => set('voiceBoost', v)}
+                hint="Égalise les syllabes douces + limiteur propre en aperçu et export"
+              />
+
               <Toggle
                 accentColor={accent}
                 label="Auto-ducking musique (FFmpeg)"
@@ -1828,7 +1869,7 @@ export default function ControlPanel({
                   accentColor={accent}
                   lbl="Atténuation musique"
                   value={config.duckingDb ?? -14}
-                  min={-18} max={-8} step={1} suffix=" dB"
+                  min={-24} max={-6} step={1} suffix=" dB"
                   onChange={e => set('duckingDb', parseInt(e.target.value))}
                 />
               )}
@@ -1909,7 +1950,20 @@ export default function ControlPanel({
                     setElPreviewLoading(true);
                     const url = await onGenerateElevenLabs();
                     setElPreviewLoading(false);
-                    if (url) { const a = new Audio(url); a.play(); }
+                    if (url) {
+                      const a = new Audio(url);
+                      try {
+                        const ac = new (window.AudioContext || window.webkitAudioContext)();
+                        const src = ac.createMediaElementSource(a);
+                        const g = ac.createGain();
+                        g.gain.value = (config.voiceVolume ?? 1.4) * (config.voiceBoost !== false ? 1.18 : 1.0);
+                        const lim = ac.createDynamicsCompressor();
+                        lim.threshold.value = -1.5; lim.ratio.value = 20;
+                        src.connect(g); g.connect(lim); lim.connect(ac.destination);
+                        a.addEventListener('ended', () => ac.close().catch(() => {}), { once: true });
+                      } catch (_) {}
+                      a.play().catch(() => {});
+                    }
                   }} style={{
                     padding: '7px 0', borderRadius: 7, background: `${accent}20`,
                     border: `1px solid ${accent}55`, color: accent, fontSize: 11, fontWeight: 700, cursor: 'pointer',

@@ -23,7 +23,7 @@ function createWindow() {
       nodeIntegration: false,
     },
     backgroundColor: '#0a0a0f',
-    title: 'VGM Vinyl Creator v2.1.1',
+    title: 'VGM Vinyl Creator v2.1.3',
     autoHideMenuBar: true,
   });
 
@@ -593,6 +593,8 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
       ttsDelaySec = 0,
       autoDucking = true,
       duckingDb = -14,
+      voiceVolume = 1.4,
+      voiceBoost = true,
       tempFilesToClean = [],
     } = opts || {};
 
@@ -638,30 +640,40 @@ ipcMain.handle('offlineExport:start', async (event, opts) => {
 
       if (hasTts) {
         const delayMs = Math.max(0, Math.round((ttsDelaySec || 0) * 1000));
+        const clampedVoiceVol = Math.max(0.2, Math.min(3.5, Number(voiceVolume) || 1.0));
         const ttsFilters = ['aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo'];
+        if (voiceBoost !== false) {
+          // Clean broadcast vocal presence: remove low rumble + level quiet syllables
+          ttsFilters.push('highpass=f=85');
+          ttsFilters.push('acompressor=threshold=-20dB:ratio=3.5:attack=10:release=140:makeup=2');
+        }
+        if (Math.abs(clampedVoiceVol - 1) > 0.005) {
+          ttsFilters.push(`volume=${clampedVoiceVol.toFixed(3)}`);
+        }
+        ttsFilters.push('alimiter=limit=0.95:attack=3:release=50');
         if (delayMs > 0) {
           ttsFilters.push(`adelay=${delayMs}|${delayMs}`);
         }
         ttsFilters.push(`apad=whole_dur=${Number(duration).toFixed(3)}`, `atrim=0:${Number(duration).toFixed(3)}`);
 
         if (autoDucking !== false) {
-          // True dynamic sidechain auto-ducking (-12 to -15 dB while voice speaks,
-          // smooth 320ms recovery back to 0 dB during pauses, musical drops & outro)
-          const absDb = Math.max(6, Math.min(20, Math.abs(duckingDb || 14)));
-          const ratio = Math.max(2, Math.min(20, Number((absDb * 0.65).toFixed(1))));
+          // Dynamic sidechain auto-ducking (-6 to -24 dB while voice speaks,
+          // smooth 300ms recovery back to 0 dB during pauses, drops & outro)
+          const absDb = Math.max(6, Math.min(24, Math.abs(duckingDb || 14)));
+          const ratio = Math.max(2.5, Math.min(20, Number((absDb * 0.8).toFixed(1))));
           const fc = [
             `[1:a]${musicFilters.join(',')}[music]`,
             `[2:a]${ttsFilters.join(',')}[tts_full]`,
             `[tts_full]asplit=2[tts_mix][tts_sc]`,
-            `[music][tts_sc]sidechaincompress=threshold=0.025:ratio=${ratio}:attack=25:release=320:knee=4:detection=rms:link=average:level_sc=1.6:makeup=1[music_ducked]`,
-            `[music_ducked][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`,
+            `[music][tts_sc]sidechaincompress=threshold=0.015:ratio=${ratio}:attack=15:release=300:knee=4:detection=rms:link=average:level_sc=2.2:makeup=1[music_ducked]`,
+            `[music_ducked][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.97:attack=5:release=50[aout]`,
           ].join(';');
           args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
         } else {
           const fc = [
             `[1:a]${musicFilters.join(',')}[music]`,
             `[2:a]${ttsFilters.join(',')}[tts_mix]`,
-            `[music][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`,
+            `[music][tts_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.97:attack=5:release=50[aout]`,
           ].join(';');
           args.push('-filter_complex', fc, '-map', '0:v:0', '-map', '[aout]');
         }

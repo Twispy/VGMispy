@@ -100,6 +100,7 @@ const DEFAULT_CONFIG = {
   discColor: '',               // empty = follows accentColor (for vinyl-colored)
   showHookIntro: false,
   hookText: "You forgot this masterpiece...",
+  hookAnimStyle: 'typewriter', // 'typewriter' | 'pop' | 'slam' | 'glitch'
   hookTextFontSize: 58,
   hookPositionY: 0.22,
   hookDuration: 5,
@@ -126,6 +127,8 @@ const DEFAULT_CONFIG = {
   syncSubtitlesToVoice: true,      // word-level sync using ElevenLabs /with-timestamps
   autoDucking: true,               // FFmpeg sidechaincompress auto-ducking (-12 to -15 dB)
   duckingDb: -14,
+  voiceVolume: 1.4,                // 140% default vocal gain (50%..300%, Web Audio + FFmpeg)
+  voiceBoost: true,                // broadcast vocal presence compressor + anti-clipping limiter
   hookTTSRate: 0.9,
   hookTTSPitch: 1.0,
   hookTTSVoice: '',
@@ -909,6 +912,11 @@ export default function App() {
           if (!hookVoiceRef.current) hookVoiceRef.current = new Audio();
           hookVoiceRef.current.src = url;
           hookVoiceRef.current.currentTime = 0;
+          analyzerRef.current?.connectPreviewVoice?.(
+            hookVoiceRef.current,
+            cfg.voiceVolume ?? 1.4,
+            cfg.voiceBoost !== false
+          );
           rendererRef.current?.setTtsAudioElement?.(hookVoiceRef.current);
           analyzerRef.current.duckGain(duckLin, 0.12);
           hookVoiceRef.current.play().catch(() => {});
@@ -921,8 +929,9 @@ export default function App() {
       } else {
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
-        utterance.rate  = cfg.hookTTSRate  ?? 0.9;
-        utterance.pitch = cfg.hookTTSPitch ?? 1.0;
+        utterance.rate   = cfg.hookTTSRate  ?? 0.9;
+        utterance.pitch  = cfg.hookTTSPitch ?? 1.0;
+        utterance.volume = Math.max(0.1, Math.min(1, cfg.voiceVolume ?? 1.4));
         if (cfg.hookTTSVoice) {
           const match = window.speechSynthesis.getVoices().find(v => v.name === cfg.hookTTSVoice);
           if (match) utterance.voice = match;
@@ -942,6 +951,11 @@ export default function App() {
 
   // Keep ref in sync so rAF loop can call it without stale closure
   useEffect(() => { triggerHookTTSRef.current = playHookTTS; }, [playHookTTS]);
+
+  // Live-update preview voice volume / clarity boost when sliders change
+  useEffect(() => {
+    analyzerRef.current?.setVoiceMix?.(config.voiceVolume ?? 1.4, config.voiceBoost !== false);
+  }, [config.voiceVolume, config.voiceBoost]);
 
   const togglePlay = useCallback(async () => {
     const audio = audioRef.current;
@@ -1532,7 +1546,11 @@ export default function App() {
     if (cfg.showHookIntro && cfg.hookTTS && cfg.hookTTSProvider === 'elevenlabs') {
       const url = await generateElevenLabsVoice();
       if (url) {
-        ttsExportEl = analyzerRef.current.connectFreshAudioForExport(url);
+        ttsExportEl = analyzerRef.current.connectFreshAudioForExport(
+          url,
+          cfg.voiceVolume ?? 1.4,
+          cfg.voiceBoost !== false
+        );
         ttsExportElRef.current = ttsExportEl;
       }
     }

@@ -319,6 +319,8 @@ export function createOfflineExporter() {
         ttsDelaySec,
         autoDucking: config.autoDucking !== false,
         duckingDb: config.duckingDb ?? -14,
+        voiceVolume: config.voiceVolume ?? 1.4,
+        voiceBoost: config.voiceBoost !== false,
         tempFilesToClean,
       });
 

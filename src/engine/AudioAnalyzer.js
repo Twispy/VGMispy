@@ -17,6 +17,14 @@ export function createAudioAnalyzer() {
   let connectedElement = null;
   let exportDest = null; // MediaStreamDestination for video export
 
+  // Dedicated voiceover preview chain (supports 50%..300% gain + soft vocal boost/limiter)
+  let previewVoiceEl = null;
+  let previewVoiceGain = null;
+  let previewVoiceComp = null;
+  let previewVoiceHp = null;
+  let currentVoiceGain = 1.4;
+  let currentVoiceBoost = true;
+
   // Pre-allocated typed arrays to avoid per-frame GC allocations at 60fps
   let freqBytes = null;
   let freqFloats = new Float32Array(64);
@@ -31,6 +39,12 @@ export function createAudioAnalyzer() {
     if (audioContext) {
       try { audioContext.close(); } catch (e) {}
     }
+
+    // Reset preview voice chain if context was recreated
+    previewVoiceEl = null;
+    previewVoiceGain = null;
+    previewVoiceComp = null;
+    previewVoiceHp = null;
 
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
     analyzer = audioContext.createAnalyser();
@@ -133,17 +147,108 @@ export function createAudioAnalyzer() {
   }
 
   /**
-   * Create a FRESH Audio element from a blob URL and connect it to the
-   * export stream. Each call creates a new element so createMediaElementSource
-   * is always valid (no single-connection limitation).
+   * Connect (once) a persistent preview voice <audio> element through a Web Audio
+   * vocal presence + gain (up to 300%) + anti-clipping limiter chain.
    */
-  function connectFreshAudioForExport(blobUrl) {
+  function connectPreviewVoice(audioElement, gainValue = 1.4, boostEnabled = true) {
+    if (!audioElement) return;
+    currentVoiceGain = Math.max(0.2, Math.min(3.5, Number(gainValue) || 1.0));
+    currentVoiceBoost = boostEnabled !== false;
+
+    if (!audioContext) {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+
+    if (previewVoiceEl !== audioElement) {
+      try {
+        const vSrc = audioContext.createMediaElementSource(audioElement);
+        previewVoiceHp = audioContext.createBiquadFilter();
+        previewVoiceHp.type = 'highpass';
+        previewVoiceHp.frequency.value = currentVoiceBoost ? 85 : 10;
+
+        previewVoiceComp = audioContext.createDynamicsCompressor();
+        previewVoiceComp.threshold.value = currentVoiceBoost ? -20 : 0;
+        previewVoiceComp.knee.value = 12;
+        previewVoiceComp.ratio.value = currentVoiceBoost ? 3.5 : 1;
+        previewVoiceComp.attack.value = 0.01;
+        previewVoiceComp.release.value = 0.14;
+
+        previewVoiceGain = audioContext.createGain();
+        previewVoiceGain.gain.value = currentVoiceGain * (currentVoiceBoost ? 1.18 : 1.0);
+
+        const limiter = audioContext.createDynamicsCompressor();
+        limiter.threshold.value = -1.5;
+        limiter.knee.value = 2;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.05;
+
+        vSrc.connect(previewVoiceHp);
+        previewVoiceHp.connect(previewVoiceComp);
+        previewVoiceComp.connect(previewVoiceGain);
+        previewVoiceGain.connect(limiter);
+        limiter.connect(audioContext.destination);
+        previewVoiceEl = audioElement;
+      } catch (e) {
+        console.warn('[TTS] connectPreviewVoice failed, falling back to element volume:', e);
+        audioElement.volume = Math.min(1, currentVoiceGain);
+      }
+    } else {
+      setVoiceMix(currentVoiceGain, currentVoiceBoost);
+    }
+  }
+
+  function setVoiceMix(gainValue, boostEnabled = currentVoiceBoost) {
+    currentVoiceGain = Math.max(0.2, Math.min(3.5, Number(gainValue) || 1.0));
+    currentVoiceBoost = boostEnabled !== false;
+    if (previewVoiceGain && audioContext) {
+      const now = audioContext.currentTime;
+      previewVoiceGain.gain.setTargetAtTime(currentVoiceGain * (currentVoiceBoost ? 1.18 : 1.0), now, 0.02);
+    }
+    if (previewVoiceComp && audioContext) {
+      previewVoiceComp.threshold.setValueAtTime(currentVoiceBoost ? -20 : 0, audioContext.currentTime);
+      previewVoiceComp.ratio.setValueAtTime(currentVoiceBoost ? 3.5 : 1, audioContext.currentTime);
+    }
+    if (previewVoiceHp && audioContext) {
+      previewVoiceHp.frequency.setValueAtTime(currentVoiceBoost ? 85 : 10, audioContext.currentTime);
+    }
+  }
+
+  /**
+   * Create a FRESH Audio element from a blob URL and connect it to the
+   * export stream with vocal gain & anti-clipping limiter.
+   */
+  function connectFreshAudioForExport(blobUrl, gainValue = 1.4, boostEnabled = true) {
     if (!audioContext || !exportDest) return null;
     try {
       const el = new Audio(blobUrl);
       const src = audioContext.createMediaElementSource(el);
-      src.connect(exportDest);
-      src.connect(audioContext.destination);
+      const gain = audioContext.createGain();
+      const boost = boostEnabled !== false;
+      gain.gain.value = Math.max(0.2, Math.min(3.5, Number(gainValue) || 1.0)) * (boost ? 1.18 : 1.0);
+
+      const limiter = audioContext.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 2;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.05;
+
+      if (boost) {
+        const comp = audioContext.createDynamicsCompressor();
+        comp.threshold.value = -20;
+        comp.knee.value = 12;
+        comp.ratio.value = 3.5;
+        comp.attack.value = 0.01;
+        comp.release.value = 0.14;
+        src.connect(comp);
+        comp.connect(gain);
+      } else {
+        src.connect(gain);
+      }
+      gain.connect(limiter);
+      limiter.connect(exportDest);
+      limiter.connect(audioContext.destination);
       console.log('[TTS] Fresh audio element connected to exportDest');
       return el;
     } catch (e) {
@@ -234,6 +339,8 @@ export function createAudioAnalyzer() {
     scheduleFades,
     resetFades,
     connectFreshAudioForExport,
+    connectPreviewVoice,
+    setVoiceMix,
     duckGain,
     setNormGain,
   };
